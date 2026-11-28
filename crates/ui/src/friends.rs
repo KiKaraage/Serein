@@ -417,6 +417,10 @@ impl MessagingUi {
 				ui.horizontal_wrapped(|ui| {
 					ui.set_min_height(32.0);
 					ui.spacing_mut().item_spacing.x = 8.0;
+					if ui.available_width() < crate::COMPACT_WIDTH {
+						// The compact shell has no docked navigation, so Friends keeps its entry.
+						self.navigation_button(ui, &language.text("open-navigation"));
+					}
 					icons::inline(ui, Icon::People, 20.0, colors.muted);
 					ui.label(
 						design::semibold(ui, language.text("friends"), 16.0)

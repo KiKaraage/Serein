@@ -1,6 +1,6 @@
 use local_store::AppPreferences;
 
-pub const MIN_WINDOW_SIZE: [u32; 2] = [760, 520];
+pub const MIN_WINDOW_SIZE: [u32; 2] = [360, 480];
 pub const DEFAULT_WINDOW_SIZE: [u32; 2] = [1120, 760];
 
 #[derive(Default)]

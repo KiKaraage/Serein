@@ -258,6 +258,9 @@ struct ProfileImage {
 
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u32 = 10 * 60;
 
+/// Below this width the shell follows Discord's mobile navigation instead of three columns.
+pub(crate) const COMPACT_WIDTH: f32 = 720.0;
+
 #[derive(Default)]
 pub struct MessagingUi {
 	poll_creator: polls::Creator,
@@ -395,6 +398,8 @@ pub struct MessagingUi {
 	friend_removal: Option<(u64, model::User)>,
 	user_direct: Option<user_direct::Pending>,
 	members_narrow_open: bool,
+	/// Compact shells dock no navigation column; the rail and channel list live in a drawer.
+	navigation_drawer_open: bool,
 	/// Only the open member request's revealed prefix; member data stays in the bounded core cache.
 	member_extent: Option<((u64, Id, u64), usize)>,
 	guild: Option<Id>,
@@ -1969,6 +1974,142 @@ impl MessagingUi {
 			}
 		}
 	}
+	/// Compact shells reach the rail and channel list through a drawer, as Discord's mobile
+	/// client does; this is its entry point.
+	pub(crate) fn navigation_button(&mut self, ui: &mut egui::Ui, label: &str) {
+		if icons::button(ui, icons::Icon::CaretLeft, 32.0, label).clicked() {
+			self.navigation_drawer_open = true;
+		}
+	}
+
+	/// The rail, channel list and account card: docked in the wide shell, mounted in the
+	/// compact drawer.
+	fn navigation_column(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		title: &str,
+		commands: &mut Vec<Command>,
+	) {
+		let background = design::window_palette(ui);
+		// See-through chrome paints each section once; a shared column coat would stack under
+		// the rail and account strip and make them denser than the title bar.
+		let layered = design::layered_sections(ui);
+		egui::Panel::bottom("account-footer")
+			.show_separator_line(false)
+			.frame(
+				egui::Frame::new()
+					// Over a window image the card's strip continues the channel list;
+					// over desktop transparency it is the rail's material, like the title bar.
+					.fill(if design::has_window_background(ui) {
+						design::section_surface(
+							ui,
+							background.sidebar,
+							design::ImageSection::ChannelList,
+						)
+					} else if layered {
+						design::section_surface(
+							ui,
+							background.base,
+							design::ImageSection::ServerList,
+						)
+					} else {
+						egui::Color32::TRANSPARENT
+					})
+					.inner_margin(egui::Margin {
+						left: 8,
+						right: 8,
+						top: 8,
+						bottom: 8,
+					}),
+			)
+			.show(ui, |ui| self.account_card(ui, state, commands));
+		self.notification_rail(ui, state, commands);
+		// The lists sit on their own rounded surface beside the rail, above the card.
+		let lists = ui.available_rect_before_wrap();
+		// A window image continues the lists into the card strip, so only it stays square.
+		let rounded = !design::has_window_background(ui);
+		ui.painter().rect_filled(
+			lists,
+			if rounded {
+				egui::CornerRadius {
+					nw: 8,
+					sw: 8,
+					..Default::default()
+				}
+			} else {
+				egui::CornerRadius::ZERO
+			},
+			design::section_surface(ui, background.sidebar, design::ImageSection::ChannelList),
+		);
+		if rounded && layered {
+			// No column coat sits under the corners, so the rail's material fills the
+			// notches and the curve still reads from the title bar into the account strip.
+			let notch =
+				design::section_surface(ui, background.base, design::ImageSection::ServerList);
+			for (corner, inward) in [
+				(lists.left_top(), egui::vec2(1.0, 1.0)),
+				(lists.left_bottom(), egui::vec2(1.0, -1.0)),
+			] {
+				design::paint_corner_notch(ui.painter(), corner, inward, 8.0, notch);
+			}
+		}
+		self.sidebar(ui, state, title, commands);
+	}
+
+	/// The drawer itself: the navigation column over a dimmed conversation, dismissed by a
+	/// backdrop click, Escape or selecting a channel.
+	fn navigation_drawer(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		title: &str,
+		commands: &mut Vec<Command>,
+	) {
+		let screen = ctx.content_rect();
+		let width = (screen.width() * 0.86).clamp(272.0, 360.0);
+		let rect = egui::Rect::from_min_size(screen.min, egui::vec2(width, screen.height()));
+		let colors = design::palette_for(ctx);
+		// The backdrop shares the drawer's layer, so ask the pointer rather than a response:
+		// anything outside the sheet dismisses, the sheet's own widgets do not.
+		let dismiss = ctx.input(|input| {
+			input.pointer.any_click()
+				&& input
+					.pointer
+					.interact_pos()
+					.is_some_and(|pos| !rect.contains(pos))
+		});
+		egui::Area::new(egui::Id::unique("navigation-drawer"))
+			.order(egui::Order::Foreground)
+			.fixed_pos(screen.min)
+			.show(ctx, |ui| {
+				ui.set_min_size(screen.size());
+				// The backdrop also blocks the conversation underneath for this frame.
+				ui.allocate_rect(screen, egui::Sense::click());
+				ui.painter()
+					.rect_filled(screen, 0, egui::Color32::from_black_alpha(120));
+				ui.painter()
+					.rect_filled(rect, 0, design::window_palette(ui).base);
+				ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+					self.navigation_column(ui, state, title, commands);
+				});
+				ui.painter().vline(
+					rect.right(),
+					rect.y_range(),
+					egui::Stroke::new(1.0, colors.border),
+				);
+			});
+		if dismiss && !egui::Popup::is_any_open(ctx) {
+			self.navigation_drawer_open = false;
+		}
+		if !egui::Popup::is_any_open(ctx)
+			&& ctx.memory(|memory| memory.top_modal_layer().is_none())
+			&& ctx.input(|input| input.key_pressed(egui::Key::Escape))
+		{
+			self.navigation_drawer_open = false;
+		}
+	}
+
 	/// Channel sidebar: context header, scrolling list and the account card.
 	fn sidebar(
 		&mut self,
@@ -2357,6 +2498,7 @@ impl MessagingUi {
 		show_members: bool,
 		wide_members: bool,
 		search_open: bool,
+		compact: bool,
 		commands: &mut Vec<Command>,
 	) {
 		let colors = design::palette(ui);
@@ -2394,12 +2536,14 @@ impl MessagingUi {
 					selected_voice,
 					show_members,
 					wide_members,
+					compact,
 					commands,
 				);
 			});
 	}
 
 	/// The header's avatar, name and actions; the DM call stage draws it over the call.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn channel_header_row(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -2407,6 +2551,7 @@ impl MessagingUi {
 		selected_voice: bool,
 		show_members: bool,
 		wide_members: bool,
+		compact: bool,
 		commands: &mut Vec<Command>,
 	) {
 		let colors = design::palette(ui);
@@ -2418,6 +2563,10 @@ impl MessagingUi {
 		let shortcuts_available = self.shortcuts_available(state);
 		ui.horizontal_centered(|ui| {
 			ui.spacing_mut().item_spacing.x = 8.0;
+			if compact {
+				// Discord's mobile chat header leads with a back chevron into the channel list.
+				self.navigation_button(ui, &language.text("open-navigation"));
+			}
 			let voice_chat_label = language.text(if self.voice_chat_open {
 				"hide-chat"
 			} else {
@@ -2514,10 +2663,35 @@ impl MessagingUi {
 					let one_to_one = one_to_one_recipient(state).is_some();
 					if self.search.open && !self.search.pins() {
 						ui.allocate_ui_with_layout(
-							egui::vec2(240.0_f32.min(ui.available_width() * 0.5).max(120.0), 28.0),
+							egui::vec2(
+								if compact {
+									(ui.available_width() * 0.55).max(120.0)
+								} else {
+									240.0_f32.min(ui.available_width() * 0.5).max(120.0)
+								},
+								28.0,
+							),
 							egui::Layout::left_to_right(egui::Align::Center),
 							|ui| self.search.header_input(ui, state, commands),
 						);
+					} else if compact {
+						// Discord's mobile header keeps an icon here instead of a search field.
+						let search = ui
+							.add_enabled_ui(state.can_search(), |ui| {
+								icons::button(
+									ui,
+									icons::Icon::Search,
+									32.0,
+									&language.text("search"),
+								)
+							})
+							.inner;
+						if search.clicked() {
+							if state.archives.is_some() {
+								commands.push(state.clear_archives());
+							}
+							self.search.toggle(false);
+						}
 					} else {
 						// Search pill.
 						let (pill, response) =
@@ -2597,44 +2771,6 @@ impl MessagingUi {
 						}
 					}
 					let pins_open = self.search.open && self.search.pins();
-					let pins = ui
-						.add_enabled_ui(state.can_search() || pins_open, |ui| {
-							icons::toggle(
-								ui,
-								icons::Icon::Pin,
-								32.0,
-								pins_open,
-								&language.text("pinned-messages"),
-							)
-						})
-						.inner;
-					if pins.clicked()
-						&& self.search.toggle(true)
-						&& let Some(command) = state.request_pins()
-					{
-						commands.push(command);
-					}
-					self.pins_anchor =
-						(self.search.open && self.search.pins()).then_some(pins.rect);
-					if let Some(c) = channel
-						.as_ref()
-						.filter(|c| c.guild.is_some() && matches!(c.kind, 0 | 5 | 15 | 16))
-					{
-						let allowed = state.can_archive(c.id, model::archives::Kind::Public);
-						let archive = ui
-							.add_enabled_ui(allowed, |ui| {
-								icons::button(
-									ui,
-									icons::Icon::Thread,
-									32.0,
-									&language.text("threads"),
-								)
-							})
-							.inner;
-						if archive.clicked() {
-							self.archive_parent = Some(c.id);
-						}
-					}
 					let can_reload = state.selected.is_some_and(|id| {
 						if state.is_forum(id) {
 							state.can_load_posts(id) && !state.posts.loading
@@ -2644,23 +2780,118 @@ impl MessagingUi {
 					});
 					let can_reconnect = state.auth == client_core::auth::AuthState::Authenticated
 						&& !state.gateway_connected;
-					let reload = ui
-						.add_enabled_ui(can_reload || can_reconnect, |ui| {
-							icons::button(
-								ui,
-								icons::Icon::Reload,
-								32.0,
-								&language.text("reload-history"),
-							)
-						})
-						.inner;
-					if reload.clicked() {
-						if can_reconnect {
-							self.reconnect_requested = true;
+					if compact {
+						// Discord's mobile header keeps the secondary tools in an overflow menu.
+						let more = ui
+							.menu_button(icons::atom(icons::Icon::More, 16.0, colors.muted), |ui| {
+								if ui
+									.add_enabled(
+										state.can_search() || pins_open,
+										egui::Button::new(language.text("pinned-messages")),
+									)
+									.clicked()
+								{
+									if self.search.toggle(true)
+										&& let Some(command) = state.request_pins()
+									{
+										commands.push(command);
+									}
+									ui.close();
+								}
+								let allowed = channel.as_ref().is_some_and(|c| {
+									c.guild.is_some()
+										&& matches!(c.kind, 0 | 5 | 15 | 16)
+										&& state.can_archive(c.id, model::archives::Kind::Public)
+								});
+								if ui
+									.add_enabled(
+										allowed,
+										egui::Button::new(language.text("threads")),
+									)
+									.clicked()
+								{
+									if let Some(c) = channel.as_ref() {
+										self.archive_parent = Some(c.id);
+									}
+									ui.close();
+								}
+								if ui
+									.add_enabled(
+										can_reload || can_reconnect,
+										egui::Button::new(language.text("reload-history")),
+									)
+									.clicked()
+								{
+									if can_reconnect {
+										self.reconnect_requested = true;
+									}
+									if can_reload {
+										commands.push(state.history(None));
+										self.timeline.follow_latest(state);
+									}
+									ui.close();
+								}
+							})
+							.response;
+						self.pins_anchor =
+							(self.search.open && self.search.pins()).then_some(more.rect);
+					} else {
+						let pins = ui
+							.add_enabled_ui(state.can_search() || pins_open, |ui| {
+								icons::toggle(
+									ui,
+									icons::Icon::Pin,
+									32.0,
+									pins_open,
+									&language.text("pinned-messages"),
+								)
+							})
+							.inner;
+						if pins.clicked()
+							&& self.search.toggle(true)
+							&& let Some(command) = state.request_pins()
+						{
+							commands.push(command);
 						}
-						if can_reload {
-							commands.push(state.history(None));
-							self.timeline.follow_latest(state);
+						self.pins_anchor =
+							(self.search.open && self.search.pins()).then_some(pins.rect);
+						if let Some(c) = channel
+							.as_ref()
+							.filter(|c| c.guild.is_some() && matches!(c.kind, 0 | 5 | 15 | 16))
+						{
+							let allowed = state.can_archive(c.id, model::archives::Kind::Public);
+							let archive = ui
+								.add_enabled_ui(allowed, |ui| {
+									icons::button(
+										ui,
+										icons::Icon::Thread,
+										32.0,
+										&language.text("threads"),
+									)
+								})
+								.inner;
+							if archive.clicked() {
+								self.archive_parent = Some(c.id);
+							}
+						}
+						let reload = ui
+							.add_enabled_ui(can_reload || can_reconnect, |ui| {
+								icons::button(
+									ui,
+									icons::Icon::Reload,
+									32.0,
+									&language.text("reload-history"),
+								)
+							})
+							.inner;
+						if reload.clicked() {
+							if can_reconnect {
+								self.reconnect_requested = true;
+							}
+							if can_reload {
+								commands.push(state.history(None));
+								self.timeline.follow_latest(state);
+							}
 						}
 					}
 				}
@@ -4616,6 +4847,8 @@ impl MessagingUi {
 			});
 			self.focus_switched_composer = state.selected.is_some() && !profile_keeps_focus;
 			self.navigation_channel = state.selected;
+			// Picking a channel is the drawer's whole purpose; leave it behind.
+			self.navigation_drawer_open = false;
 			self.guild = state
 				.selected
 				.and_then(|id| state.channel(id))
@@ -4628,97 +4861,41 @@ impl MessagingUi {
 		if self.shows_title_bar() {
 			self.title_bar(ui, state, &mut commands, &title);
 		}
+		// Discord's mobile client keeps the conversation full width and reaches servers and
+		// channels through a drawer, so a compact shell docks no navigation column.
+		let compact = ui.available_width() < COMPACT_WIDTH;
 		// Server rail and channel list share one resizable column so the account card can
 		// span both, like Discord's bottom-left user pill.
 		let rail = notifications::RAIL_WIDTH;
-		let sidebar_max = self.prepare_reading_sidebar(ui, "navigation", rail);
-		// See-through chrome paints each section once; a shared column coat would stack under
-		// the rail and account strip and make them denser than the title bar.
-		let layered = design::layered_sections(ui);
-		let navigation = egui::Panel::left("navigation")
-			.resizable(true)
-			.show_separator_line(!design::has_window_background(ui))
-			.default_size(rail + f32::from(self.reading_preferences.sidebar_width).min(sidebar_max))
-			.size_range(rail + 190.0..=rail + sidebar_max)
-			.frame(
-				egui::Frame::new()
-					.fill(if layered {
-						egui::Color32::TRANSPARENT
-					} else {
-						background.base
-					})
-					.inner_margin(0),
-			)
-			.show(ui, |ui| {
-				egui::Panel::bottom("account-footer")
-					.show_separator_line(false)
-					.frame(
-						egui::Frame::new()
-							// Over a window image the card's strip continues the channel list;
-							// over desktop transparency it is the rail's material, like the title bar.
-							.fill(if design::has_window_background(ui) {
-								design::section_surface(
-									ui,
-									background.sidebar,
-									design::ImageSection::ChannelList,
-								)
-							} else if layered {
-								design::section_surface(
-									ui,
-									background.base,
-									design::ImageSection::ServerList,
-								)
-							} else {
-								egui::Color32::TRANSPARENT
-							})
-							.inner_margin(egui::Margin {
-								left: 8,
-								right: 8,
-								top: 8,
-								bottom: 8,
-							}),
-					)
-					.show(ui, |ui| self.account_card(ui, state, &mut commands));
-				self.notification_rail(ui, state, &mut commands);
-				// The lists sit on their own rounded surface beside the rail, above the card.
-				let lists = ui.available_rect_before_wrap();
-				// A window image continues the lists into the card strip, so only it stays square.
-				let rounded = !design::has_window_background(ui);
-				ui.painter().rect_filled(
-					lists,
-					if rounded {
-						egui::CornerRadius {
-							nw: 8,
-							sw: 8,
-							..Default::default()
-						}
-					} else {
-						egui::CornerRadius::ZERO
-					},
-					design::section_surface(
-						ui,
-						background.sidebar,
-						design::ImageSection::ChannelList,
-					),
-				);
-				if rounded && layered {
-					// No column coat sits under the corners, so the rail's material fills the
-					// notches and the curve still reads from the title bar into the account strip.
-					let notch = design::section_surface(
-						ui,
-						background.base,
-						design::ImageSection::ServerList,
-					);
-					for (corner, inward) in [
-						(lists.left_top(), egui::vec2(1.0, 1.0)),
-						(lists.left_bottom(), egui::vec2(1.0, -1.0)),
-					] {
-						design::paint_corner_notch(ui.painter(), corner, inward, 8.0, notch);
-					}
-				}
-				self.sidebar(ui, state, &title, &mut commands);
-			});
-		self.record_reading_sidebar(navigation.response.rect.width() - rail);
+		// In a compact shell the drawer owns the whole column; a docked panel would steal
+		// chat width.
+		if !compact {
+			self.navigation_drawer_open = false;
+			let sidebar_max = self.prepare_reading_sidebar(ui, "navigation", rail);
+			// See-through chrome paints each section once; a shared column coat would stack
+			// under the rail and account strip and make them denser than the title bar.
+			let layered = design::layered_sections(ui);
+			let navigation = egui::Panel::left("navigation")
+				.resizable(true)
+				.show_separator_line(!design::has_window_background(ui))
+				.default_size(
+					rail + f32::from(self.reading_preferences.sidebar_width).min(sidebar_max),
+				)
+				.size_range(rail + 190.0..=rail + sidebar_max)
+				.frame(
+					egui::Frame::new()
+						.fill(if layered {
+							egui::Color32::TRANSPARENT
+						} else {
+							background.base
+						})
+						.inner_margin(0),
+				)
+				.show(ui, |ui| {
+					self.navigation_column(ui, state, &title, &mut commands)
+				});
+			self.record_reading_sidebar(navigation.response.rect.width() - rail);
+		}
 		if self.channel_preferences_changed {
 			self.channel_cache.invalidate();
 		}
@@ -4805,9 +4982,13 @@ impl MessagingUi {
 				show_members,
 				wide_members,
 				true,
+				compact,
 				&mut commands,
 			);
-			let width = if wide_members {
+			let width = if compact {
+				// Discord's mobile search takes the whole screen instead of a side pane.
+				ui.available_width()
+			} else if wide_members {
 				search::PANE_WIDTH.min(ui.available_width() * 0.45)
 			} else {
 				(ui.available_width() * 0.6).max(240.0)
@@ -4958,6 +5139,7 @@ impl MessagingUi {
 						show_members,
 						wide_members,
 						false,
+						compact,
 						&mut commands,
 					);
 				}
@@ -5741,6 +5923,10 @@ impl MessagingUi {
 		self.onboarding.show(&ctx, state, &mut commands);
 		self.scroll.clear_if_unbound(&ctx);
 		self.scroll.paint(&ctx);
+		// The compact drawer floats over the conversation, below toasts.
+		if compact && self.navigation_drawer_open {
+			self.navigation_drawer(&ctx, state, &title, &mut commands);
+		}
 		// Clear the title bar and channel header so a notice never sits on the chrome.
 		self.toasts
 			.show(&ctx, if self.shows_title_bar() { 96.0 } else { 60.0 });
@@ -9637,7 +9823,15 @@ pub fn debug_member_voice_status_check(mut state: State, mut private: State) {
 						"dm-list" => {
 							view.channel_list(ui, state);
 						}
-						_ => view.channel_header_row(ui, state, false, false, false, &mut vec![]),
+						_ => view.channel_header_row(
+							ui,
+							state,
+							false,
+							false,
+							false,
+							false,
+							&mut vec![],
+						),
 					},
 				);
 				let found = output.shapes.iter().any(|shape| {

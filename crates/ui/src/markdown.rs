@@ -3670,8 +3670,8 @@ impl Formatted {
 			font_id: if style.code {
 				FontId::monospace(size)
 			} else if style.strong {
-				// egui has no synthetic bold: emphasis comes from the bundled heavier face.
-				FontId::new(size, crate::design::semibold_family(ui.ctx()))
+				// egui has no synthetic bold: emphasis comes from the bundled Bold (700) face.
+				FontId::new(size, crate::design::bold_family(ui.ctx()))
 			} else {
 				FontId::new(size, body.family)
 			},

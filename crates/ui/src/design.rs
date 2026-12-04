@@ -1061,8 +1061,14 @@ pub fn paint_backdrop(ctx: &egui::Context) {
 
 pub const SEMIBOLD: &str = "semibold";
 pub const MEDIUM: &str = "medium";
-/// The regular, medium and semibold families again, for text on accent fills; see [`ink_family`].
-pub const ON_ACCENT: [&str; 3] = ["on accent", "on accent medium", "on accent semibold"];
+pub const BOLD: &str = "bold";
+/// The regular, medium, semibold and bold families again, for text on accent fills; see [`ink_family`].
+pub const ON_ACCENT: [&str; 4] = [
+	"on accent",
+	"on accent medium",
+	"on accent semibold",
+	"on accent bold",
+];
 const WEIGHTS_KEY: &str = "serein-font-weights";
 // Called by `fonts::install` for one context; until then the weight families resolve to
 // the default face so headless contexts (tests) never reference an unknown family.
@@ -1093,8 +1099,11 @@ fn weight(ctx: &egui::Context, name: &str) -> FontFamily {
 				std::sync::OnceLock::new();
 			static SEMIBOLD_NAME: std::sync::OnceLock<std::sync::Arc<str>> =
 				std::sync::OnceLock::new();
+			static BOLD_NAME: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
 			let cached = if name == MEDIUM {
 				&MEDIUM_NAME
+			} else if name == BOLD {
+				&BOLD_NAME
 			} else {
 				&SEMIBOLD_NAME
 			};
@@ -1107,11 +1116,17 @@ fn weight(ctx: &egui::Context, name: &str) -> FontFamily {
 pub fn semibold_family(ctx: &egui::Context) -> FontFamily {
 	weight(ctx, SEMIBOLD)
 }
+pub fn bold_family(ctx: &egui::Context) -> FontFamily {
+	weight(ctx, BOLD)
+}
 pub fn medium_family(ctx: &egui::Context) -> FontFamily {
 	weight(ctx, MEDIUM)
 }
 pub fn semibold(ui: &egui::Ui, text: impl Into<String>, size: f32) -> RichText {
 	RichText::new(text).font(FontId::new(size, semibold_family(ui.ctx())))
+}
+pub fn bold(ui: &egui::Ui, text: impl Into<String>, size: f32) -> RichText {
+	RichText::new(text).font(FontId::new(size, bold_family(ui.ctx())))
 }
 pub fn medium(ui: &egui::Ui, text: impl Into<String>, size: f32) -> RichText {
 	RichText::new(text).font(FontId::new(size, medium_family(ui.ctx())))
@@ -1122,6 +1137,7 @@ pub enum Weight {
 	Regular,
 	Medium,
 	Semibold,
+	Bold,
 }
 
 /// The family that lays out `weight`.
@@ -1130,6 +1146,7 @@ pub fn family(ctx: &egui::Context, weight: Weight) -> FontFamily {
 		Weight::Regular => FontFamily::Proportional,
 		Weight::Medium => medium_family(ctx),
 		Weight::Semibold => semibold_family(ctx),
+		Weight::Bold => bold_family(ctx),
 	}
 }
 
@@ -1144,15 +1161,17 @@ pub fn family(ctx: &egui::Context, weight: Weight) -> FontFamily {
 /// shows the control behind it, so the ordinary family applies.
 pub fn ink_family(ui: &egui::Ui, weight: Weight, text: Color32, surface: Color32) -> FontFamily {
 	if surface.a() > 0 && ui.visuals().dark_mode == (luminance(text) < luminance(surface)) {
-		static NAMES: [std::sync::LazyLock<std::sync::Arc<str>>; 3] = [
+		static NAMES: [std::sync::LazyLock<std::sync::Arc<str>>; 4] = [
 			std::sync::LazyLock::new(|| ON_ACCENT[0].into()),
 			std::sync::LazyLock::new(|| ON_ACCENT[1].into()),
 			std::sync::LazyLock::new(|| ON_ACCENT[2].into()),
+			std::sync::LazyLock::new(|| ON_ACCENT[3].into()),
 		];
 		let index = match weight {
 			Weight::Regular => 0,
 			Weight::Medium => 1,
 			Weight::Semibold => 2,
+			Weight::Bold => 3,
 		};
 		let family = FontFamily::Name(NAMES[index].clone());
 		// Only a palette whose accent text runs against the appearance publishes the twins;
@@ -1246,14 +1265,11 @@ pub fn apply(ctx: &egui::Context) {
 		let mut style = (*ctx.style_of(theme)).clone();
 		style.text_styles.insert(
 			egui::TextStyle::Heading,
-			FontId::new(
-				f32::from(metrics.heading_size.unwrap_or(20)),
-				semibold_family(ctx),
-			),
+			FontId::new(f32::from(metrics.heading_size.unwrap_or(20)), bold_family(ctx)),
 		);
 		style.text_styles.insert(
 			egui::TextStyle::Body,
-			FontId::proportional(f32::from(metrics.body_size.unwrap_or(15))),
+			FontId::proportional(f32::from(metrics.body_size.unwrap_or(16))),
 		);
 		style.text_styles.insert(
 			egui::TextStyle::Button,

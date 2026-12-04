@@ -860,7 +860,7 @@ impl ThemeEditor {
 								);
 								let style = &mut theme.style;
 								for (label, value, default, min, max) in [
-									("Body text", &mut style.body_size, 15, 10, 28),
+									("Body text", &mut style.body_size, 16, 10, 28),
 									("Headings", &mut style.heading_size, 20, 12, 40),
 									("Buttons", &mut style.button_size, 14, 10, 28),
 									("Icons", &mut style.icon_size, 20, 16, 24),

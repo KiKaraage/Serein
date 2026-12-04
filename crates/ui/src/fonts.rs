@@ -3,10 +3,11 @@ use egui::{Context, FontData, FontDefinitions, FontFamily};
 use std::sync::{Arc, Mutex, Weak};
 
 pub const MAX_CUSTOM_FONT_BYTES: usize = 32 * 1024 * 1024;
-const CUSTOM: [&str; 3] = [
+const CUSTOM: [&str; 4] = [
 	"Serein Custom",
 	"Serein Custom Medium",
 	"Serein Custom SemiBold",
+	"Serein Custom Bold",
 ];
 const DEFINITIONS_KEY: &str = "serein-font-definitions";
 
@@ -389,6 +390,11 @@ pub fn apply_custom(ctx: &Context, font: Option<&CustomFont>) {
 			CUSTOM[2],
 			600.0,
 		),
+		(
+			FontFamily::Name(crate::design::BOLD.into()),
+			CUSTOM[3],
+			700.0,
+		),
 	] {
 		definitions.font_data.remove(name);
 		definitions
@@ -427,6 +433,7 @@ const SYMBOLS: &[u8] = include_bytes!("../../../assets/fonts/NotoSansSymbols2-Re
 const INTER: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 const INTER_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.ttf");
 const INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+const INTER_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-Bold.ttf");
 
 /// Discord display-name fonts by `display_name_styles.font_id`. Each is installed the first time
 /// a styled name needs it, so sessions with name styles off never parse them. Néo-Castel (7) is
@@ -914,6 +921,7 @@ fn add_fallback(definitions: &mut FontDefinitions, name: &str, data: FontData) {
 		FontFamily::Monospace,
 		FontFamily::Name(crate::design::MEDIUM.into()),
 		FontFamily::Name(crate::design::SEMIBOLD.into()),
+		FontFamily::Name(crate::design::BOLD.into()),
 	] {
 		definitions
 			.families
@@ -951,6 +959,7 @@ fn add_on_accent(definitions: &mut FontDefinitions, ramp: egui::epaint::FontColo
 			FontFamily::Name(crate::design::SEMIBOLD.into()),
 			crate::design::ON_ACCENT[2],
 		),
+		(FontFamily::Name(crate::design::BOLD.into()), crate::design::ON_ACCENT[3]),
 	] {
 		let faces = definitions.families.entry(family).or_default().clone();
 		let twins = faces
@@ -1021,7 +1030,7 @@ fn cjk() -> Vec<u8> {
 
 fn definitions(with_cjk: bool) -> FontDefinitions {
 	let mut definitions = FontDefinitions::default();
-	// Inter leads proportional text; two heavier faces provide Discord-style emphasis
+	// Inter leads proportional text; three heavier faces provide Discord-style emphasis
 	// (egui has no synthetic bold). Each weight family falls back to egui's defaults.
 	let weights = [
 		(FontFamily::Proportional, "Inter", INTER),
@@ -1034,6 +1043,11 @@ fn definitions(with_cjk: bool) -> FontDefinitions {
 			FontFamily::Name(crate::design::SEMIBOLD.into()),
 			"Inter SemiBold",
 			INTER_SEMIBOLD,
+		),
+		(
+			FontFamily::Name(crate::design::BOLD.into()),
+			"Inter Bold",
+			INTER_BOLD,
 		),
 	];
 	let defaults = definitions.families[&FontFamily::Proportional].clone();
@@ -1651,6 +1665,7 @@ mod tests {
 				+ INTER.len()
 				+ INTER_MEDIUM.len()
 				+ INTER_SEMIBOLD.len()
+				+ INTER_BOLD.len()
 				<= 16 * 1024 * 1024
 		);
 		let collection = cjk();

@@ -764,3 +764,108 @@ overage, reduce scope (e.g. Flatpak-builder-only measurement on ≥16-core /
 ≥16 GB hardware), wait for upstream perf, or stay on egui. The vendored
 tree, repointed spikes, and gate shell are in place so any of those paths
 resumes without redoing 1a/1b.
+
+### J5 — 2026-12-13: Q1 gate accepted by owner; benchmarking means app performance
+
+**Gate decision.** The owner accepts the cold-build overage measured in J4
+(Rune cold check 2.12× the egui `ui` crate on the 2-core/3.7 GB host).
+Milestone 1 proceeds to implementation. Build-time figures remain recorded
+for honesty but are **not** a gate.
+
+**Benchmarking rule (binding).** "Performance" in this port means the
+*application's* runtime performance — frame CPU time, first-frame latency,
+scroll/append behaviour, RSS against the <100 MB goal (Q10) — measured
+headless via Rune tooling (`--snap` frame stats, `--tree`, `Runtime` frame
+drives) and, where a window exists, real-window runs. Build-process time
+is informational only. Memory is iterated toward, not gated on, per Q10.
+
+**Workspace-shape finding (milestone 2 blocker, recorded before working
+around it).** The gate shell and spikes live in standalone workspaces
+because the shipped workspace's root `[patch.crates-io]` table cannot also
+patch the Rune forks: the shipped lockfile resolves `wgpu-hal 30.0.2`,
+`naga 30.0.2` from crates.io (via egui-wgpu), while vendored Rune pins its
+patched forks at 30.0.1. A root patch entry forces one copy for both UIs
+and breaks resolution/ABI for the egui side. Promoting the Rune UI into
+the shipped workspace therefore needs an explicit, tested decision (align
+wgpu-hal/naga patch versions and re-verify the egui GPU path, or keep the
+Rune UI as a separate binary/workspace lane until parity). Milestone 2
+grows the standalone shell with the real architecture (client-core state
+seam, Fluent, synthetic fixtures) and defers the promotion question; no
+egui build may regress for the port.
+
+**Atomic checkpoint.** Milestone-1 state committed locally on `rune` as
+five commits (RFC/journal, spikes, workspace exclusion, vendor import,
+gate shell); nothing pushed.
+
+### J6 — 2026-12-13: workspace-merge blocker for the client-core seam (proven)
+
+Milestone 2 tried to wire the gate shell to the shipped crates
+(`client-core` without `transport`, `model`, `test-support`) from its
+standalone workspace. Resolution fails deterministically:
+
+```
+error inheriting `blake3` from workspace root manifest's `workspace.dependencies.blake3`
+`dependency.blake3` was not found in `workspace.dependencies`
+```
+
+Proven by minimal repro (rune-only passes; rune + any shipped-workspace
+path dep fails): **Cargo merges every workspace in one dependency graph
+into a single workspace**, and `workspace = true` in the vendored crates
+then resolves against the *shipped* root manifest, which has no `blake3`
+(and ~60 other Rune pins). The spikes never hit this because their graphs
+contain no shipped-workspace crate. Adding the missing keys to the shipped
+root merely moves the failure (`procwatch` then resolves to the
+non-existent `crates/procwatch`): inherited *path* deps cannot point into
+`vendor/rune` from the shipped table without breaking the shipped build's
+own resolution. This is the same class of blocker as J5's `[patch]`
+conflict, now proven at the manifest level, and it means the Rune UI
+cannot consume `client-core` until the workspace question is decided:
+either (a) the Rune UI becomes a shipped-workspace member with vendored
+inherited deps repointed (large, touches the egui build), or (b) the
+vendored crates' `workspace = true` references are rewritten to explicit
+versions/paths inside `vendor/rune` (a named vendored patch, against the
+"minimal edits" rule in `vendor/rune/SEREIN-PATCH.md` — recorded here
+before doing it), or (c) the shell keeps a local state port until parity.
+Milestone 2 continues on the gate shell without the seam; the decision is
+the owner's, with (b) recommended as the smallest reversible step.
+
+### J7 — 2026-12-13: milestone 2 shell skeleton on a local state port (app-perf baseline)
+
+**What landed.** `tools/rune-shell` is now the milestone-2 skeleton (still
+a standalone workspace, excluded from the shipped build): guild rail,
+channel sidebar, members, virtualized conversation, bounded `TextEdit`
+composer, long-press message menu stub, and the settled responsive rules
+(500px breakpoint, stepped hiding 500–768px, Discord-Mobile page
+navigation). Because the `client-core` seam is blocked (J6), state is a
+documented local port: BTreeMap timeline bounded at 500 rows / 4 MiB
+(mirroring `session-cache`), pending-send queue bounded at 64 items,
+composer char budget 2000 via `El::max_len`, synthetic fixture data only
+(shapes/texts mirroring `test_support::chat_demo_state`; no network
+imports in the crate). Swapping the local port for a real
+`client_core::State` is a one-line `App::demo` change once the workspace
+decision (J6 options a/b/c) is taken; everything above it (view, rows,
+composer wiring) is written against the shipped shapes so it survives the
+swap.
+
+**Verified headless.** 5/5 `Runtime` unit tests (wide render, stepped
+hiding at 600/499px, narrow page navigation, bounded submit, timeline
+budget). `--tree` at 1120px shows the full wide shell with all 9 demo
+rows mounted under `rows/msg-<id>/author|body`; `--snap` renders
+(129 KB PNG, 583 instances, 46 layout nodes). Two API facts recorded
+honestly: `El::on_long_press` takes `(state, PointerEvent, Tx)`, and
+`virtual_rows` keys mounted rows by the *key closure's* output (the row
+element's own `.key` is overridden in tree paths) — the shell's key
+closure now returns the same `msg-<id>` the row builder uses.
+
+**App-performance baseline (J5 rule: app perf, not build perf).** First
+headless `--snap` frame on the 2-core/3.7 GB host: GPU init 1620 ms
+(cold device), first frame 34.6 ms CPU, 583 instances. `--tree` first
+frame 268.8 ms (includes the cold font/shaping warm-up on this starved
+host). These are cold-host baselines for the synthetic shell, quoted for
+trend, not gates; RSS and warm frame times get measured properly once
+surfaces land and a bigger host is available.
+
+**Open.** Workspace decision (J6) blocks the real state seam; Discord
+markdown rendering on Rune spans (milestone 3, the §6 cost centre);
+Fluent wiring (keys exist in `crates/ui/locales`; shell strings move to
+Fluent keys with milestone 3); windowed/long-press gesture pass.

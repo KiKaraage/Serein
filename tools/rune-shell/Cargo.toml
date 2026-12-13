@@ -25,6 +25,7 @@ rune = { path = "../../vendor/rune/crates/rune", default-features = false, featu
 client-core = { path = "../../crates/client-core" }
 model = { path = "../../crates/model" }
 test-support = { path = "../../crates/test-support" }
+extensions = { path = "../../crates/extensions" }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 fluent-templates = { version = "=0.15.1", default-features = false, features = ["macros", "walkdir"] }
 
@@ -34,6 +35,13 @@ fluent-templates = { version = "=0.15.1", default-features = false, features = [
 # client-core's transport was built against (Cargo.toml in repo root);
 # without them crates.io wreq breaks wreq-util's Chrome profiles. Mirrored
 # here because this standalone workspace resolves its own graph.
+# wasmi version family must stay at 2.0.4 as a set (see Cargo.lock):
+# wasmi 2.0.4's caret deps otherwise resolve wasmi_ir/core/collections
+# to 2.0.6, whose renamed ops break wasmi 2.0.4's dispatch loop
+# (branch_*_sz/rz missing). The shipped lockfile pins 2.0.4 throughout;
+# the shell lockfile mirrors it (journal J18). Do not `cargo update`
+# wasmi here without pinning the whole family.
+
 [patch.crates-io]
 wreq = { git = "https://github.com/0x676e67/wreq", rev = "cd76bcdf1307153de289d34e072528bdf0510a3b" }
 btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }

@@ -1132,3 +1132,21 @@ presence dot (online/idle/dnd/offline colours) and custom status text,
 bounded at 64 rendered slots (lazy paging for large guilds is a later
 surface; the shipped state already windows slots at 200). Verified with
 a synthetic `MemberList` fixture through the real Runtime (25/25 tests).
+
+### J18 — 2026-12-13: extensions glue stub (wasmi pin trap recorded)
+
+`crates/extensions` links unchanged into the shell (read-only
+presentation: manifest rows, bounded capability/action lists, settings
+catalog section, theme palette hex → Rune colour mapping). No execution
+path is wired (desktop shell owns the extension host); no Psychoscript.
+
+**Version-pin trap (proven).** Fresh resolution of the shell graph pulls
+`wasmi_ir/core/collections 2.0.6` (caret deps of wasmi 2.0.4), whose
+renamed ops (`branch_*_sz/_rz` gone) break wasmi 2.0.4's dispatch loop —
+8× E0425, in a graph that looks identical to the shipped one. The
+shipped workspace never sees it because its lockfile pins the family at
+2.0.4. Fix: `cargo update --precise 2.0.4` for the whole family in the
+shell lockfile, which is now **tracked** (it encodes the pin; header
+comment in `tools/rune-shell/Cargo.toml` warns against unpinned updates).
+An earlier wrong hypothesis (profile opt-level pin) was tested, falsified
+by the fingerprint diff, and removed before commit. 27/27 tests green.

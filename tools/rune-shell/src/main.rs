@@ -31,6 +31,7 @@
 
 mod i18n;
 mod composer;
+mod extensions_ui;
 mod markdown;
 
 use rune::{
@@ -841,6 +842,7 @@ fn settings_page(s: &App) -> El {
         );
         let _ = label_tag;
     }
+    page = page.child(extensions_ui::catalog_section(&[]));
     let _ = s;
     page
 }

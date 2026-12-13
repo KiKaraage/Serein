@@ -33,8 +33,8 @@ mod i18n;
 mod markdown;
 
 use rune::{
-    Align, AppSpec, Color, Cx, El, GrowthSpec, Phase, PointerEvent, ScrollSpec, Side,
-    TextEdit, TextStyle, Tx, col, el, memo, row, text, text_input,
+    Align, AppSpec, Color, Cx, El, GrowthSpec, Phase, Pixels, PointerEvent, ScrollSpec,
+    Side, TextEdit, TextStyle, Tx, col, el, memo, row, text, text_input,
 };
 use std::borrow::Cow;
 
@@ -54,6 +54,9 @@ enum Page {
     /// Rail + channels page (narrow mode) / sidebar context (wide mode).
     Channels,
     Chat,
+    Voice,
+    Forum,
+    Search,
     Settings,
 }
 
@@ -164,9 +167,33 @@ impl App {
         }
     }
 
+    fn reseed(&mut self, core: client_core::State) {
+        self.core = core;
+        self.page = Page::Chat;
+        self.draft = TextEdit::new("").rich();
+        self.menu_for = None;
+        self.hovered = None;
+        self.revealed.clear();
+        self.reply_to = None;
+        self.core.revision += 1;
+    }
+
     fn apply_scene(&mut self, name: &str) {
         match name {
             "channels" => self.page = Page::Channels,
+            "voice" => {
+                self.reseed(test_support::voice_demo_state());
+                self.page = Page::Voice;
+            }
+            "call" => {
+                self.reseed(test_support::call_demo_state());
+                self.page = Page::Voice;
+            }
+            "forum" => {
+                self.reseed(test_support::forum_overview_demo_state());
+                self.page = Page::Forum;
+            }
+            "search" => self.page = Page::Search,
             "settings" => self.page = Page::Settings,
             "menu" => {
                 self.menu_for = self.core.timeline.iter().next_back().map(|m| m.id);
@@ -496,6 +523,147 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
     body
 }
 
+/// Synthetic CPU frame for a video tile (RFC section 7: `Pixels` v1
+/// presentation; frames arrive as RGBA from the producer, Rune uploads
+/// dirty rows — no view re-run). Bounded 160x90; colour varies by seed id
+/// so tiles are distinguishable in `--snap` without any real media.
+fn synthetic_frame(seed: u64) -> Pixels {
+    let (w, h) = (160u32, 90u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let base = (seed.wrapping_mul(2_654_435_761) >> 24) as u8;
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            rgba[i] = base.wrapping_add((x / 16) as u8);
+            rgba[i + 1] = base.wrapping_add((y / 12) as u8);
+            rgba[i + 2] = 128u8.wrapping_add(base / 2);
+            rgba[i + 3] = 255;
+        }
+    }
+    Pixels::from_rgba(w, h, rgba)
+}
+
+fn voice_stage(s: &App, cx: &mut Cx<App>) -> El {
+    let _ = cx;
+    let mut stage = col().key("voice-stage").grow(1.0).w_full();
+    // Active call tiles first (bounded by MAX_PARTICIPANTS = 64).
+    let mut tiles: Vec<(u64, String, bool, bool, bool)> = Vec::new();
+    if let Some(call) = &s.core.voice.active {
+        for p in call.participants.iter().take(64) {
+            let name = s
+                .core
+                .timeline
+                .iter()
+                .find(|m| m.author.id == p.user)
+                .map(|m| m.author.name.clone())
+                .unwrap_or_else(|| format!("user-{}", p.user.0));
+            tiles.push((p.user.0, name, p.muted || p.deafened, p.video, p.streaming));
+        }
+        stage = stage.child(text(call.phase.label()).key("voice-phase"));
+    }
+    // Roster (channels with people in them) when no active call.
+    if tiles.is_empty() {
+        for entry in s.core.voice.roster.iter().take(64) {
+            let name = entry
+                .member
+                .as_ref()
+                .map(|m| m.user.name.clone())
+                .unwrap_or_else(|| format!("user-{}", entry.participant.user.0));
+            tiles.push((
+                entry.participant.user.0,
+                name,
+                entry.participant.muted || entry.participant.deafened,
+                entry.participant.video,
+                entry.participant.streaming,
+            ));
+        }
+    }
+    if tiles.is_empty() {
+        stage = stage.child(text("not connected (stub)").key("voice-empty"));
+        return stage;
+    }
+    let mut grid = col().key("voice-tiles").w_full();
+    for (id, name, muted, video, streaming) in &tiles {
+        let mut tile = col()
+            .key(format!("voice-tile-{id}"))
+            .w_full()
+            .h(120.0)
+            .child(text(name.clone()).key("tile-name"));
+        if *video || *streaming {
+            let frame = synthetic_frame(*id);
+            tile = tile.child(
+                el()
+                    .key("tile-video")
+                    .w_full()
+                    .h(90.0)
+                    .pixels(&frame),
+            );
+        }
+        if *muted {
+            tile = tile.child(text("muted").key("tile-muted"));
+        }
+        grid = grid.child(tile);
+    }
+    stage.child(grid)
+}
+
+fn forum_overview(s: &App) -> El {
+    let mut page = col().key("forum-overview").grow(1.0).w_full();
+    // Forum channels (kind 15/16) list their threads/posts; bounded at 64.
+    let mut shown = 0usize;
+    for channel in &s.core.channels {
+        if !matches!(channel.kind, 15 | 16) || shown >= 64 {
+            continue;
+        }
+        page = page.child(
+            el()
+                .key(format!("forum-channel-{}", channel.id.0))
+                .w_full()
+                .h(40.0)
+                .child(text(channel.name.clone())),
+        );
+        shown += 1;
+    }
+    if shown == 0 {
+        // Fall back to the seeded channel list so the surface is visible
+        // in fixtures without a forum channel.
+        for channel in s.core.channels.iter().take(64) {
+            page = page.child(text(channel.name.clone()));
+        }
+    }
+    page
+}
+
+fn search_stub(s: &App) -> El {
+    let mut page = col().key("search-page").grow(1.0).w_full();
+    page = page.child(text("search (stub)").key("search-title"));
+    // Show up to 64 recent timeline hits so the surface has content in
+    // fixtures; real search runs through client-core's search state.
+    for message in s.core.timeline.iter().rev().take(64) {
+        page = page.child(text(message.content.chars().take(80).collect::<String>()));
+    }
+    page
+}
+
+fn settings_page(s: &App) -> El {
+    let mut page = col().key("settings-page").grow(1.0).w_full();
+    page = page.child(text(i18n::translate("rune-nav-settings")).key("settings-title"));
+    page = page.child(text(i18n::translate("language-label")).key("settings-language-label"));
+    for tag in i18n::tags() {
+        page = page.child(
+            el()
+                .key(format!("lang-{tag}"))
+                .w_full()
+                .h(32.0)
+                .on_press(|_a: &mut App| {})
+                .child(text(i18n::translate("language-system"))),
+        );
+        let _ = tag;
+    }
+    let _ = s;
+    page
+}
+
 fn settings_stub() -> El {
     el()
         .key("settings-page")
@@ -512,6 +680,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 
     if narrow {
         let body = match s.page {
+            Page::Voice | Page::Forum | Page::Search => conversation(s, cx),
             Page::Channels => col()
                 .key("channels-page")
                 .grow(1.0)
@@ -568,7 +737,13 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mut shell = row().key("shell-wide").w_full().h_full();
     shell = shell.child(guild_rail(s));
     shell = shell.child(channel_list(s).w(sidebar_w));
-    shell = shell.child(conversation(s, cx));
+    shell = shell.child(match s.page {
+        Page::Voice => voice_stage(s, cx),
+        Page::Forum => forum_overview(s),
+        Page::Search => search_stub(s),
+        Page::Settings => settings_page(s),
+        _ => conversation(s, cx),
+    });
     if show_members {
         shell = shell.child(member_list(s));
     }
@@ -581,6 +756,11 @@ fn main() {
             ("channels", |s| s.apply_scene("channels")),
             ("settings", |s| s.apply_scene("settings")),
             ("menu", |s| s.apply_scene("menu")),
+            ("spoiler", |s| s.apply_scene("spoiler")),
+            ("voice", |s| s.apply_scene("voice")),
+            ("call", |s| s.apply_scene("call")),
+            ("forum", |s| s.apply_scene("forum")),
+            ("search", |s| s.apply_scene("search")),
         ],
         ..AppSpec::new("Serein (Rune shell)", (1120.0, 760.0), App::demo, view)
     });
@@ -681,6 +861,41 @@ mod tests {
         assert!(tb.is_some(), "toolbar mounted for hovered row");
         let tb = tb.expect("toolbar");
         assert!(tb.rect[1] < last.rect[1], "toolbar above row: tb={:?} row={:?}", tb.rect, last.rect);
+    }
+
+    #[test]
+    fn voice_scene_shows_tiles() {
+        let mut rt = Runtime::new(App::demo(), view, (1120.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        // Drive the voice scene through the runtime's scene support by
+        // reseeding directly (same path apply_scene uses).
+        rt.state.apply_scene("voice");
+        rt.invalidate();
+        rt.frame(0.0);
+        for _ in 0..4 { rt.frame(1.0 / 120.0); }
+        assert!(has_key(&rt, "voice-stage"), "voice stage mounted");
+        assert!(
+            rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("voice-tile-"))),
+            "roster tiles mounted"
+        );
+    }
+
+    #[test]
+    fn forum_and_search_scenes_mount() {
+        let mut rt = Runtime::new(App::demo(), view, (1120.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.state.apply_scene("forum");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(has_key(&rt, "forum-overview"), "forum mounted");
+        rt.state.apply_scene("search");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(has_key(&rt, "search-page"), "search mounted");
+        rt.state.apply_scene("settings");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(has_key(&rt, "settings-title"), "settings mounted");
     }
 
     #[test]

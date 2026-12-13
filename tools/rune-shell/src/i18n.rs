@@ -47,8 +47,37 @@ fn bundle_for(tag: &str, source: &str) -> FluentBundle<FluentResource> {
     bundle
 }
 
+fn active_tag() -> &'static str {
+    // Settings-page selection lives in `App`; the loader defaults to en-US
+    // until the settings surface wires the preference through (milestone 4).
+    "en-US"
+}
+
 static BUNDLE: LazyLock<FluentBundle<FluentResource>> =
-    LazyLock::new(|| bundle_for("en-US", CATALOGS[0].1));
+    LazyLock::new(|| bundle_for(active_tag(), CATALOGS[0].1));
+
+/// Negotiate a BCP-47-ish tag to a bundled catalog tag (en-US fallback),
+/// mirroring the shipped `language_from_tag` posture.
+pub fn from_tag(tag: &str) -> &'static str {
+    let lower = tag.to_ascii_lowercase();
+    for &(t, _) in CATALOGS {
+        if lower == t.to_ascii_lowercase() || lower.starts_with(&format!("{}-", t.to_ascii_lowercase())) {
+            return t;
+        }
+    }
+    if lower.starts_with("zh-tw") || lower.starts_with("zh-hant") || lower.starts_with("zh-hk") {
+        return "zh-TW";
+    }
+    if lower.starts_with("zh") {
+        return "zh-CN";
+    }
+    "en-US"
+}
+
+/// All bundled catalog tags (settings picker source).
+pub fn tags() -> impl Iterator<Item = &'static str> {
+    CATALOGS.iter().map(|(t, _)| *t)
+}
 
 /// Translate `key` (en-US active bundle). Unknown keys return a visible
 /// marker rather than empty text, matching the shipped loader's posture.

@@ -986,3 +986,34 @@ every catalog parses and carries the keys.
 Remaining milestone-4 surfaces: members/profiles polish, voice stage
 (`Pixels` presentation), forum, search, settings page (incl. language
 detection), embeds/attachments, extensions glue, strike compositor.
+
+### J11 — 2026-12-13: milestone 4 (part 2) voice/forum/search/settings surfaces
+
+**Voice stage.** Wide-mode `Page::Voice` renders the stage from the real
+`client_core::voice` state: active-call participants first (bounded at
+`MAX_PARTICIPANTS` = 64 tiles), else the channel roster; phase label from
+`Phase::label()`; muted badges; video/streaming tiles present a
+synthetic bounded 160x90 RGBA frame via `Pixels::from_rgba` + `El::pixels`
+(RFC section 7 v1 CPU presentation — no `NativeSurface`, no media
+pipeline touched; frames are fixture-generated, never captured).
+Scenes `voice` (roster fixture, 3 tiles on channel 25) and `call`
+(DM-call fixture, 2 tiles) mount headlessly; `--snap` of the voice scene
+renders (249 instances, 51 ms first frame on this host).
+
+**Forum / search / settings.** `Page::Forum` lists forum channels
+(kind 15/16, bounded 64) from the shipped forum fixture; `Page::Search`
+stubs the page over the bounded timeline (64 hits); `Page::Settings`
+renders the language picker over all 15 catalog tags (selection wiring
+with the active-bundle switch is the next settings step; the loader's
+`from_tag` negotiation is in place). Scene support in tests drives
+`rt.state.apply_scene` + `invalidate()` (Runtime state is a public field;
+direct mutation without invalidation leaves stale frames — recorded so
+future tests don't rediscover it).
+
+**Verified.** 18/18 shell tests. Headless `--tree` per scene: voice (34
+elements, 3 tiles), call (28, 2 tiles), forum (23), search (31), settings
+(53, language rows). Disk hit 91% again with the shell target present;
+cleaned to 35 GB free. Remaining: members/profiles polish, embeds/
+attachments, composer pills + autocomplete (milestone 5 in the original
+sequence, now folded here), extensions glue, login coexistence spike,
+Flatpak wiring.

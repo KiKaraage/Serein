@@ -905,3 +905,53 @@ GPU init — starved-host baseline per J5). Spikes still resolve; shipped
 untouched (md5-verified) — the de-workspacing cost the shipped build
 nothing, as designed. The J5 `[patch]` version alignment (30.0.1 forks
 vs shipped registry 30.0.2) remains deferred to UI-merge time.
+
+### J9 — 2026-12-13: milestone 3 Discord markdown on Rune spans
+
+**What landed.** `tools/rune-shell/src/markdown.rs`: a faithful parse
+rebuild of the shipped `crates/ui/src/markdown.rs` semantics (studied
+case by case, not translated blindly) on `pulldown-cmark` + Rune `Span`s:
+CommonMark core with Discord deviations (`>>>` quote-all, `>` one-line
+quote with lazy continuation off, `-# ` subtext, blank lines preserved,
+headings >3 literal, inline ``` ``` ``` fences are blocks, `[image: ]`
+placeholders, bare-URL chips); Discord tokens on literal text only
+(user `<@id>`/`<@!id>`, role `<@&id>`, channel `<#id>`, game `<@$id>`,
+`@everyone`/`@here`, `<t:secs[:style]>`, custom emoji `<:name:id>`/
+`<a:name:id>`) via the shipped `model::` prefix parsers, never in code,
+never when escaped; spoiler scoping independent of the style stack
+(merged empty regions, 32-region cap with reuse, unmatched opener
+literal); adjacent literal `Text` events merged before tokenizing
+(pulldown-cmark fragments at `<` — the main porting trap, found by probe);
+identical bounds (8 KiB/128 lines, 512 events, depth 16, 16 links, 100
+mentions → literal fallback). Bounded `FormatCache` (512 entries/1 MiB,
+LRU clock) ported and unit-tested, though row-local parsing is used for
+now (see below). Timestamps format deterministically in UTC (Hinnant
+civil-from-days; an initial u64 `doe` overflow for negative days was
+caught by test and rewritten in signed math); `R` renders the absolute
+form until a clock-seeded relative lands. Jumbo follows the shipped rule
+(emoji-only, ≤27; custom emoji counts as artwork, not a mention).
+
+**Verified.** 13/13 tests (9 parser + 4 shell): typed mention/channel/
+role/game spans, timestamps + custom emoji, spoiler scoping incl.
+crossing emphasis and unmatched-literal, code never tokenizes, escapes
+inert, heading/quote/list/subtext, bounds degrade, jumbo, cache bounds.
+Headless `--tree`: demo message `Hey <@2> — see <#21>` renders resolved
+as `Hey @𝖘𝖓𝖎𝖎𝖝. (synthetic) — see #long-form` through the real
+`client_core::State` resolution path; `--snap` OK (696 instances, 692
+glyphs on this host vs 583/581 pre-markdown — the demo bodies now shape
+through `rich()` spans). Token resolution mirrors shipped order
+(mentions → self → friend → recipients → member list) without the
+egui-only nickname/role-colour layers (milestone 4).
+
+**Recorded gaps (milestone 4, not hidden).** Rune `Span` has no
+strikethrough field — strike renders plain until a compositor/effect
+pass. Spoilers conceal via transparent ink + dark plate (width
+preserved, no reflow on reveal) with `spoiler-<region>` keys; the reveal
+store + press handling are milestone 4. Custom emoji render `:name:`
+labels (artwork via `Pixels` is the media milestone). Code fences render
+plain monospace with tag (syntax highlighting is a surface). The
+`FormatCache` is built and tested but rows currently parse fresh per
+build (bounded 8 KiB input, window-only rows); wiring the cache through
+`&S`-only lazy row builders needs memo-lifetime work, noted so the
+duplicate path is not mistaken for the design. Height estimates still
+use the simple line estimator (embeds/attachments are milestone 4).

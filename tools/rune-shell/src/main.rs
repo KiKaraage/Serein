@@ -29,6 +29,8 @@
 
 #![forbid(unsafe_code)]
 
+mod markdown;
+
 use rune::{
     AppSpec, Color, Cx, El, GrowthSpec, PointerEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
     memo, row, text, text_input,
@@ -170,13 +172,95 @@ fn estimate_height(body: &str, chars_per_line: f32) -> f32 {
     (58.0 + 18.0 * lines).clamp(24.0, 1200.0)
 }
 
-fn message_row(message: &model::Message) -> El {
-    let body = message.display_text().into_owned();
+fn resolve_token(core: &client_core::State, message: &model::Message, style: &markdown::Style) -> Option<String> {
+    // Same resolution order as the shipped renderer (mentions.rs):
+    // message.mentions, self, friends, channel recipients, member list,
+    // member search, timeline authors. Niches (nicknames, role colours)
+    // land with milestone 4; labels here are the display names.
+    if let Some(id) = style.mention {
+        let id = model::Id(id);
+        if let Some(u) = message.mentions.iter().find(|u| u.id == id) {
+            return Some(format!("@{}", u.name));
+        }
+        if core.user.as_ref().is_some_and(|u| u.id == id) {
+            return core.user.as_ref().map(|u| format!("@{}", u.name));
+        }
+        if let Some(u) = core.friend(id) {
+            return Some(format!("@{}", u.name));
+        }
+        if let Some(ch) = core.channel(message.channel) {
+            if let Some(u) = ch.recipients.iter().find(|u| u.id == id) {
+                return Some(format!("@{}", u.name));
+            }
+        }
+        if let Some(members) = &core.members {
+            for slot in members.slots.iter().flatten() {
+                if let model::MemberSlot::Person(member) = slot {
+                    if member.user.id == id {
+                        let name = member.nick.clone().unwrap_or_else(|| member.user.name.clone());
+                        return Some(format!("@{name}"));
+                    }
+                }
+            }
+        }
+        return Some(format!("@unknown-{id}"));
+    }
+    if let Some(id) = style.channel {
+        let id = model::Id(id);
+        if let Some(name) = core.channel(id).map(|c| c.name.clone()) {
+            return Some(format!("#{name}"));
+        }
+        if let Some(name) = core.channel_reference_name(id) {
+            return Some(format!("#{name}"));
+        }
+        return Some(format!("#{id}"));
+    }
+    if let Some(id) = style.role {
+        let id = model::Id(id);
+        let guild = core.channel(message.channel).and_then(|c| c.guild);
+        if let Some(g) = guild {
+            if let Some(roles) = core.guild_roles(g) {
+                if let Some(r) = roles.iter().find(|r| r.id == id) {
+                    return Some(format!("@{}", r.name));
+                }
+            }
+        }
+        return Some(format!("@role-{id}"));
+    }
+    if let Some(id) = style.game {
+        let _ = id;
+        return Some("@game".to_owned());
+    }
+    if style.mass_mention {
+        return Some("@everyone".to_owned());
+    }
+    if let Some(id) = style.custom_emoji {
+        // Artwork lands with milestone 4's image lane; the :name: label
+        // keeps the token visible and copyable meanwhile (shipped fallback).
+        if let Some(g) = core.channel(message.channel).and_then(|c| c.guild) {
+            if let Some(guild) = core.guild(g) {
+                if let Some(emojis) = &guild.emojis {
+                    if let Some(e) = emojis.iter().find(|e| e.id.0 == id) {
+                        return Some(format!(":{}:", e.name));
+                    }
+                }
+            }
+        }
+        return Some(format!(":emoji{id}:"));
+    }
+    None
+}
+
+fn message_row(core: &client_core::State, message: &model::Message) -> El {
+    // Parse is bounded (8 KiB input) and row-local; the bounded FormatCache
+    // lands with the memo-lifetime work noted in journal J9.
+    let parsed = markdown::Formatted::parse(&message.content);
+    let body = markdown::render(&parsed, |style| resolve_token(core, message, style));
     col()
         .key(format!("msg-{}", message.id.0))
         .w_full()
         .child(text(message.author.name.clone()).key("author"))
-        .child(text(body).key("body"))
+        .child(body.key("body"))
 }
 
 fn guild_rail(s: &App) -> El {
@@ -264,8 +348,19 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                     let id = message.id;
                     let rev = message.revision;
                     let shared = message.clone();
+                    // Rows build lazily from &App; resolve token labels
+                    // eagerly at build time (bounded by the visible window)
+                    // so the memo closure needs no State borrow.
+                    let core = &a.core;
+                    let resolve = |style: &markdown::Style| resolve_token(core, &shared, style);
+                    let body = markdown::render(&markdown::Formatted::parse(&shared.content), resolve);
                     memo(format!("msg-{}", id.0), (id.0, rev), move || {
-                        message_row(&shared).on_long_press({
+                        col()
+                            .key(format!("msg-{}", id.0))
+                            .w_full()
+                            .child(text(shared.author.name.clone()).key("author"))
+                            .child(body.key("body"))
+                            .on_long_press({
                             let id = shared.id;
                             move |a: &mut App, _ev: PointerEvent, _tx: &mut Tx| a.menu_for = Some(id)
                         })

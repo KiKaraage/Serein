@@ -1,6 +1,10 @@
 [workspace]
 members = ["apps/desktop", "crates/*", "tools/*"]
 default-members = ["apps/desktop"]
+# Standalone spike harnesses and the milestone-1 gate shell for the Rune
+# port RFC (docs/rune-ui-rfc.md); they carry their own workspace and must
+# not join the shipped build.
+exclude = ["tools/rune-spikes", "tools/rune-shell"]
 resolver = "3"
 
 [workspace.package]

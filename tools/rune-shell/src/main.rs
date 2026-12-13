@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 mod i18n;
+mod composer;
 mod markdown;
 
 use rune::{
@@ -74,6 +75,9 @@ struct App {
     /// Composer draft editor; reset on channel switch, submitted through
     /// `core.prepare_text_send`.
     draft: TextEdit,
+    /// Synthetic pill artwork cache (bounded by item count; real decoding
+    /// is the media lane). Keyed by pill id.
+    pill_images: std::collections::HashMap<String, Pixels>,
     /// Bounded log of drained `Command`s (debug surface until the desktop
     /// shell executes them); newest last, capped by item count.
     command_log: Vec<String>,
@@ -114,6 +118,7 @@ impl App {
             core,
             page: Page::Chat,
             draft: TextEdit::new("").rich(),
+            pill_images: std::collections::HashMap::new(),
             command_log: Vec::new(),
             menu_for: None,
             hovered: None,
@@ -148,10 +153,12 @@ impl App {
     }
 
     fn submit_draft(&mut self, _tx: &mut Tx) {
-        let content = self.draft.text.clone();
-        if content.trim().is_empty() {
+        if self.draft.text.trim().is_empty() {
             return;
         }
+        let last = self.draft.text.len();
+        self.draft.set_selection(0, last);
+        let content = self.draft.selected_with_pills(|id| composer::wire_for_pill(id));
         let cmd = self.core.prepare_text_send(&content);
         self.drain(cmd);
         self.draft = TextEdit::new("").rich();
@@ -456,15 +463,45 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                 })
                 .virtual_row_estimates_version(revision),
         );
-    let composer = el()
-        .key("composer")
-        .w_full()
-        .child(
-            text_input(&s.draft, TextStyle::new(16.0, 400.0))
-                .key("composer-input")
-                .on_edit(|a: &mut App| &mut a.draft)
-                .on_submit(|a: &mut App, tx: &mut Tx| a.submit_draft(tx)),
-        );
+    let pill_images = s.pill_images.clone();
+    let input = text_input(&s.draft, TextStyle::new(16.0, 400.0))
+        .key("composer-input")
+        .pill_inline_image(move |id| composer::pill_image(id, &pill_images))
+        .on_edit(|a: &mut App| &mut a.draft)
+        .on_submit(|a: &mut App, tx: &mut Tx| a.submit_draft(tx));
+    let mut composer_col = col().key("composer").w_full();
+    if let Some(query) = composer::detect_query(&s.draft) {
+        if let Some(channel) = s.core.selected {
+            let cands = composer::candidates(&s.core, channel, &query);
+            if !cands.is_empty() {
+                let mut pop = col().key("autocomplete").w_full();
+                for (idx, cand) in cands.into_iter().enumerate() {
+                    let pick = cand.pick.clone();
+                    let range = query.range.clone();
+                    pop = pop.child(
+                        el()
+                            .key(format!("ac-{idx}"))
+                            .w_full()
+                            .h(36.0)
+                            .on_press(move |a: &mut App| {
+                                let id = pick.pill().0;
+                                if matches!(pick, composer::Pick::Emoji(..) | composer::Pick::Game(_))
+                                    && !a.pill_images.contains_key(&id)
+                                    && a.pill_images.len() < 256
+                                {
+                                    a.pill_images
+                                        .insert(id.clone(), composer::synthetic_pill_pixels(&id));
+                                }
+                                composer::insert_pick(&mut a.draft, range.clone(), &pick);
+                            })
+                            .child(text(cand.label)),
+                    );
+                }
+                composer_col = composer_col.child(pop);
+            }
+        }
+    }
+    let composer = composer_col.child(input);
     let mut body = col().key("conversation").grow(1.0).child(scroll).child(composer);
     if let Some(target) = s.hovered {
         // Root-mounted anchored toolbar overlapping the row above (spike 6):
@@ -896,6 +933,28 @@ mod tests {
         rt.invalidate();
         rt.frame(0.0);
         assert!(has_key(&rt, "settings-title"), "settings mounted");
+    }
+
+    #[test]
+    fn autocomplete_popout_and_pill_submit() {
+        use rune::TextEdit as TE;
+        let mut rt = Runtime::new(App::demo(), view, (1120.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.state.draft = TE::new("hey @ro").rich();
+        rt.state.draft.set_caret(rt.state.draft.text.len());
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(has_key(&rt, "autocomplete"), "popout mounted for @query");
+        // Pick the first candidate (Robin) -> pill inserts, wire maps on submit.
+        let (x, y) = rt.find("ac-0").expect("first candidate present");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.draft.text.contains('@'), "pill label in draft: {:?}", rt.state.draft.text);
+        let mut tx = Tx::default();
+        rt.state.submit_draft(&mut tx);
+        assert_eq!(rt.state.core.pending.len(), 1, "one optimistic send queued");
+        assert!(rt.state.command_log.iter().any(|c| c == "Send"), "log: {:?}", rt.state.command_log);
     }
 
     #[test]

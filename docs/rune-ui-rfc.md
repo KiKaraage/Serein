@@ -1017,3 +1017,28 @@ cleaned to 35 GB free. Remaining: members/profiles polish, embeds/
 attachments, composer pills + autocomplete (milestone 5 in the original
 sequence, now folded here), extensions glue, login coexistence spike,
 Flatpak wiring.
+
+### J12 — 2026-12-13: milestone 4 (part 3) composer pills + autocomplete
+
+`tools/rune-shell/src/composer.rs` ports the shipped composer's app layer
+(`composer_text.rs`/`mentions.rs` semantics, not the egui rendering):
+query detection at the caret (`@`/`#`/`:` triggers, word-char guard,
+64-char/bounded), candidate building from client-core state in shipped
+order (self → members → recipients → timeline authors → roles → games;
+channels; guild custom emoji), caps at the shipped values (8 rows,
+256 emoji matched / 32 shown), pick → `replace_with_pill` (one undo
+step), submit wire-mapping through `selected_with_pills` (unknown pills
+keep labels, never dropped), synthetic image pills for emoji/game picks
+via `pill_inline_image` (bounded 256-entry cache), `@silent` leading
+token, `@time` pick. The composer mounts the popout above the field when
+a query is active.
+
+Verified: 22/22 tests incl. an end-to-end Runtime drive (type `@ro` →
+popout → press first candidate → pill in draft → submit → exactly one
+`pending` optimistic message + `Send` command logged). Knownusers
+ordering note: the demo fixture's Robin is reachable via timeline
+authors (the shipped known_users walk order), which the first test run
+caught — candidates now include that source.
+
+Remaining for parity surfaces: members/profiles polish, embeds/
+attachments in rows, extensions UI glue, login coexistence, Flatpak.

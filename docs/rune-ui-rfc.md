@@ -1057,3 +1057,37 @@ anchors don't jump when cards mount. Verified headless against
 estimator terms in unit tests via the demo timeline; 23/23 tests.
 Attachment-card visual proof rides the `message(500)` load_page fixture
 in a later surface pass; the card code path is shared with embeds.
+
+### J14 — 2026-12-13: login coexistence spike (spike 7) + extensions assessment
+
+**Spike 7 (`login_coexistence`, new).** The shipped Linux views
+(`platform::LoginView`/`CaptchaView`) already expose the exact contract a
+foreign-loop host needs: separate GTK window, nonblocking bounded
+`pump()` (≤16 GLib iterations / ≤2 ms + display flush), 100 ms throttled
+handoff query, `wake()` callback. The spike proves headlessly that
+Rune's `AppSpec::poll` seam hosts that pump shape: 6/6 cases pass (poll
+drives the bounded pump without starving frames; budget respected;
+handshake delivers and surfaces in the same frame; spec carries the
+hook). `native_view` inline hosting remains NOT the Linux path (GTK
+opens its own display — documented v1 limit); the separate-window plan
+from RFC section 8 stands. Not proven (needs a display): actual GTK/
+WebKit window creation under Wayland and keyboard interplay — windowed
+passes, recorded honestly. One fake-fidelity fix along the way: the
+100 ms wall throttle is meaningless under Rune's virtual clock, so the
+spike throttles by pump ticks (the real view keeps its wall throttle;
+the shell's poll runs on both clocks).
+
+**Extensions (Q11).** `crates/extensions` (6,172 LOC) is egui-free and
+stays as-is; the UI glue (themes → palettes, tweaks → flags, actions →
+commands) ports with the surfaces. No Psychoscript. The shell currently
+does not link `crates/extensions`; wiring the manifest/catalog types
+into a settings/extensions page is the next glue step and needs no
+framework decision — noted so it isn't mistaken for done.
+
+**Open.** Flatpak wiring (sequence step 7): vendored Rune must enter
+`packaging/flatpak/build.py`'s tracked-files copy + `cargo vendor
+--locked` flow, with `tools/rune-shell` promoted or excluded per the
+packaging decision; the shipped egui Flatpak build must stay green
+throughout (the shell is not shipped yet, so the safe step is: prove
+the vendored tree survives `git ls-files` copy + offline `cargo vendor`
+for the shell graph, without touching the shipped manifest's build).

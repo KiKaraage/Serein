@@ -29,6 +29,10 @@ path = "src/bin/discord_markdown.rs"
 name = "hover_toolbar"
 path = "src/bin/hover_toolbar.rs"
 
+[[bin]]
+name = "login_coexistence"
+path = "src/bin/login_coexistence.rs"
+
 # Spikes run against the vendored Rune tree (vendor/rune, pinned
 # be0b669b885086a0d3000b19c61b16df40f912b8; docs/rune-ui-rfc.md §3, §11).
 [dependencies]

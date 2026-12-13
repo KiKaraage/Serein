@@ -1,0 +1,766 @@
+# RFC: porting Serein from egui to Rune (parallel UI, feature-frozen)
+
+Status: **draft; all big spikes explored, implementation not yet planned**.
+§11 lists the spike harnesses and results; §13 records the owner's answers
+to the earlier open questions. Nothing in `crates/ui` or `apps/desktop` has
+changed yet.
+
+This RFC evaluates replacing Serein's egui/eframe UI with
+[Rune](https://github.com/anomalyco/rune) behind a feature-frozen, parallel
+implementation. The non-UI crates (`model`, `discord-protocol`, `discord-api`,
+`discord-gateway`, `discord-voice`, `client-core`, `local-store`, `platform`) are
+not in scope: they are already UI-agnostic and would not change. The scope is
+`crates/ui` (~240k lines including `apps/desktop`) replaced by a new Rune UI
+crate and a new desktop shell, vendoring Rune itself at a pinned revision.
+
+Labels in this document follow the repo convention: **documented** (stated in
+upstream docs), **restricted** (verified in source), **unofficial** (we rely on
+behaviour upstream does not promise), and **unverified** (plausible but not yet
+proven). Claims about Rune are restricted-source claims from the checkouts at
+`~/serein-rune/{rune,opencode-rune,egui}` unless marked otherwise.
+
+## 1. Owner decisions recorded for this RFC
+
+These were settled by the owner before the spikes below and are not relitigated
+here:
+
+1. **Motivation:** easier iteration and less fork maintenance; better usage
+   efficiency (headless tooling, synthetic fixtures) is a goal, not a side
+   effect.
+2. **Shape:** feature-frozen parallel UI replacement. The egui UI remains
+   shippable until the Rune UI reaches parity; no new features land in either
+   UI during the port.
+3. **Composer:** Rune's `TextEdit` is expected to carry Serein's composer; every
+   spike potential is to be checked case by case (§5).
+4. **Timeline/custom paint:** assumed covered by Rune, to be verified (§6).
+5. **Media:** adopt `rune-media` where it suits, keep Serein-owned pipelines
+   where absolutely needed (§7).
+6. **Login webview:** Servo embedding to be evaluated (§8).
+7. **i18n:** try `rune-i18n` (§9).
+8. **Vendoring:** vendor Rune itself at a pinned revision (like today's
+   `vendor/egui`), rather than consuming git dependencies with
+   `[patch.crates-io]` overrides.
+9. **Packaging:** x86_64 Flatpak first; all existing packaging formats later.
+10. **Design:** Discord-like layout with new chrome is acceptable; pixel
+    fidelity to the egui UI is not required.
+11. **Responsive/mobile (added later):** the Rune UI must implement a
+    mobile-compatible responsive layout: usable at narrow widths and on mobile
+    Linux OSes (touch, small portrait viewports, no hover). See §10.
+12. **Build budget (Q1):** measure first; acceptable while Rune build time
+    does not exceed **130% of the egui Serein build time** on the same host
+    and profile. Measured 2026-12-12, see §3 (currently **over budget** on
+    cold builds — see journal J1).
+13. **Image pills are structural (Q2):** custom emoji and game icons inline
+    in the editor are a core Discord-client requirement, not a fast follow;
+    spiked in §5 (spike 4).
+14. **Hover toolbar overlaps (Q3):** overlapping-the-previous-row placement
+    is the required Discord UX, not an anchored popover; spiked in §6
+    (spike 6).
+15. **Login (Q5):** `native_view` hosting where supported, plus the existing
+    separate ephemeral GTK login window on Linux, is fine. (Whether
+    WebKitGTK currently renders on the login path is a separate, pre-existing
+    issue.)
+16. **i18n (Q6):** stay on **Fluent**; do not migrate to `rune-i18n`. §9 is
+    retained as the evaluated-and-rejected record.
+17. **Narrow navigation (Q7):** follow Discord Mobile: at narrow widths the
+    server rail + channel list become a page you navigate *back* from the
+    chat page (like Settings becoming the main page) — a navigation stack,
+    not drawers over columns.
+18. **Touch actions (Q8):** long-press plus message-row swipe first
+    (`El::on_long_press`, kit `SwipeRow`).
+19. **Breakpoint (Q9):** 500px as the narrow breakpoint (owner-set; see §10
+    for how this differs from opencode-rune's 768px and what it implies).
+20. **Memory target (Q10):** Serein currently uses 100–300 MB; the ideal is
+    to consistently go **below 100 MB**, iterated along the way (not a gate).
+21. **Extensions (Q11):** port the UI glue; Wasm plugins stay (they are good
+    today). `crates/extensions` ports as-is per §9.
+22. **Upstream engagement (Q12):** all port iterations stay local on
+    `KiKaraage/Serein` branch `rune`; use docs as the journal; patch
+    `rune-edit`/`rune-text` locally when needed, reporting upstream to
+    anomalyco/rune **only when absolutely needed and proven**.
+
+## 2. Why consider leaving egui at all
+
+Staying on egui is not standing still, and this RFC is not “egui is dead”.
+Serein pins egui `41a2b3f6` (0.37 + Nov 30 main); upstream `main` was only 23
+commits ahead at the time of writing and has since released 0.38 with real
+wins (EmbeddedView, faster mixed-size text, pixel-snapped TextEdit). The cost
+of staying is concentrated, not general:
+
+- **The fork.** `vendor/egui/SEREIN-PATCH.md` carries 31 patches (7,468 patch
+  lines). Most are small upstream PRs awaiting review, but the stubborn core
+  is behaviour we own forever: paint-only frames (0026), managed texture
+  updates while hidden (0029), RTL shaping metadata (0007/0021/0022),
+  emoji-presentation font routing (0020), glyph-atlas byte budget (0023),
+  selection-focus reporting (0030), colour-transfer gamma (0028). Every egui
+  bump means rebasing that series; upstream accepts PRs, so the series can
+  shrink, but it will not reach zero on any realistic timescale.
+- **Text quality workarounds.** egui rasterizes CPU grayscale coverage. Serein
+  compensates with `design.rs` machinery (hinting off, subpixel binning,
+  dark-mode gamma 0.5 via patch 0028, on-accent twin faces). This is
+  permanent, app-owned complexity in the most visible surface of the client.
+- **Hand-rolled infrastructure.** Mixed-height virtualization, anchoring,
+  jump-to-present, selection-across-virtualization (patch 0024), hover
+  toolbars, and shape-scraping test assertions are Serein inventions because
+  egui does not provide them.
+
+Against that, egui is eight years old, MIT OR Apache-2.0, has a large example
+ecosystem, and moves slowly (~235 commits/90 days, effectively one maintainer
+plus contributors). Slow is dependable. Any port must beat that baseline on
+the specific costs above, not on novelty.
+
+## 3. What Rune is (restricted-source facts)
+
+- Native GPU-rendered Rust UI framework: wgpu rendering, Taffy layout, Parley
+  text shaping, analytic springs. MIT. First commit 2026-10-22; ~6,226
+  commits in 90 days, ~97% from two authors (Luke Parker, Kit Langton).
+  **Pre-release**: pin a `dev` revision; `dev` is never rewritten. Upstream
+  takes no pull requests (“open an issue; our agents usually turn it around”).
+- Programming model is retained/declarative: `fn view(s: &S, cx: &mut Cx<S>) -> El`
+  builds an element tree; handlers are queued between frames
+  (`.on_press(|s: &mut S| …)`); `Tracked`/`Selector`/`region`/`memo` provide
+  reactive caching; `Live<T>` binds high-frequency values (scroll offsets,
+  audio levels) with zero view commits; `virtual_rows` virtualizes lists with
+  per-item height estimates and measured-height caching designed to avoid
+  scroll jumps on estimate drift.
+- Companion crates that matter here: `rune-edit` (rich text editing: pills,
+  bidi display maps, IME bridges, bounded undo, HTML clipboard), `rune-media`
+  (audio output/mixer, video, zero-copy `NativeSurface`:
+  IOSurface/D3D shared textures/dmabuf, recorder, thumbnails), `rune-kit`
+  (themed components matching `@opencode/ui`, not Discord), `rune-i18n`
+  (JSON catalogs, CLDR plurals, compile-time keys, reactive locale switching),
+  `rune-psychoscript` (sandboxed JS UI plugins), `rune-spell` (platform
+  spellcheck; Hunspell on Linux).
+- Headless tooling is first-class: `--snap` (PNG), `--tree` (element dump),
+  `--script` (scripted input), deterministic virtual clock, `Runtime` unit
+  tests that drive pointer/keyboard without a window.
+- `opencode-rune` is a full Electron replacement built on Rune, including a
+  production virtualized chat timeline (`crates/session-view`, ~11k LOC) and
+  a narrow-viewport machine (`features/narrow`, §10). It is a reference, not a
+  dependency: its kernel/feature/JS-plugin architecture is opinionated and
+  would import OpenCode assumptions.
+
+### Dependency and toolchain facts (measured)
+
+- A consumer must add five `[patch.crates-io]` entries (`winit`,
+  `wgpu-hal`, `naga`, `sctk-adwaita`, `parley_engine`) at the **same git rev**
+  as the `rune` dependency, or Cargo silently builds duplicate copies. With
+  vendoring this becomes path dependencies inside the vendored tree (the
+  forks are already path dependencies of the vendored checkout), which is the
+  simpler and more reproducible shape for Flatpak offline builds.
+- Rune pins rustc 1.99.1; Serein pins 1.100.1 and the Flatpak manifest asserts
+  equality with Serein's pin. Verified externally:
+  `cargo check -p hello` at Rune `be0b669b` compiles clean under 1.100.1, so
+  the vendored copy can drop its `rust-toolchain.toml` and build with the
+  repo toolchain.
+- Linux runtime: Rune dlopens `libxkbcommon.so.0` / `libwayland-client.so.0`
+  (present in the GNOME Flatpak runtime). Default features pull media, PDF
+  preview, SVG, embedded fonts (~1.25 MB), web video; opencode-rune builds
+  with `default-features = false, features = ["hunspell", "media"]` as a
+  template for trimming.
+- Scale: Rune is ~1.4M LOC / 36 crates vs egui ~143k LOC / 17 crates.
+- **Build budget (Q1, measured 2026-12-12, same host: 2 cores, 3 GB RAM,
+  fresh target dirs):** egui `cargo check -p ui` 3m01s (+ `cargo build -p
+  serein` 3m22s); Rune `cargo check` of the tiny `hello` example 6m43s and
+  its debug link 18m55s (319 MB binary, 5.8 GB target dir). Even `hello`
+  alone exceeds the owner's 130% budget on **cold** builds; warm incremental
+  checks are seconds on both sides. The debug-link figure is dominated by
+  one host with 3 GB RAM (linking is RAM-bound) and by Rune's default
+  features (media/pdf/svg/tooling); it is not a Flatpak-builder prediction.
+  Levers before judging: trim features (opencode-rune template), measure
+  release+thin-LTO in the builder, and compare *like-for-like* (full Serein
+  UI on Rune vs full Serein UI on egui). Until then, Q1 remains open with a
+  failing cold-build signal — see journal J1.
+
+## 4. The egui → Rune trade, briefly
+
+| Dimension | egui today | Rune | Verdict |
+|---|---|---|---|
+| Programming model | Immediate mode; rerun `ui()` per repaint; own caches and repaint-discipline patches | Retained; keyed identity; `Live<T>` zero-commit updates; springs without re-running `view` | Rune wins runtime behaviour; idioms must be relearned; semantic rewrite, not translation |
+| Fork/dependency burden | 31 own patches; upstream takes PRs; slow base | No own patches, but 5 pinned fork crates; pre-release, no PRs, no releases | Converts semantic rebasing into mechanical rev bumps; see §3 |
+| Text rendering/editing | CPU grayscale; Serein gamma/RTL/emoji patches | Parley + Windfoil GPU outlines; selectable smoothing; `rune-edit` with pills/bidi/IME/undo | Biggest visible win; biggest spike (§5) |
+| Layout/virtualization | Manual placer; fixed-height `show_rows`; Serein hand-rolled the rest | Taffy flex/grid; `virtual_rows` with estimates/sections/append-only; anchored popovers | Better primitives; different footguns; spike (§6) |
+| Custom paint | `ui.painter().add(Shape::…)` anywhere | `Shape` ops; `El::effect` + `Compositor` escape hatch | Loses spontaneity for one-offs; wins retained damage |
+| Media | CPU RGBA texture uploads; patch 0029 for hidden updates | `Pixels`; zero-copy `NativeSurface` | Wins only if producers emit GPU handles (§7) |
+| A11y/i18n | AccessKit (patched narrowly); Fluent, 15 locales, no reactive switching | AccessKit incl. vendored patched adapters; `rune-i18n` reactive, compile-time keys | Slight win both; i18n migration is its own project (§9) |
+| Testing/tooling fit | `egui_kittest` + shape-scraping in several Serein tests | Headless `--snap`/`--tree`/`--script`; `Runtime` tests, no window | Clear fit win for Serein's synthetic-fixture policy |
+| Longevity | 8 years, crates.io, docs.rs | ~7 weeks of history at writing, git-rev pinning, two-author bus factor | Structural risk, not just age; mitigated by vendoring |
+
+## 5. Spike: composer (case by case)
+
+Serein's composer surface (`crates/ui/src/composer_text.rs`, 1,462 LOC;
+`rtl.rs`; `mentions.rs`; patches 0007/0020/0021/0022/0025) exists largely to
+fight egui: inline artwork over retained wire text, manual logical↔visual
+bidi mapping, deleted-inline selection snapping, link-paste rewriting inside
+`TextEdit` events, explicit undo checkpoints.
+
+Each case, checked against `rune-edit` source and its tests:
+
+| Serein requirement | Rune `TextEdit` | Status |
+|---|---|---|
+| Mention/channel/game pills: atomic, delete-whole, caret steps over, wire text ≠ display label | `Mark::Pill(id)` with exactly these semantics; `insert_pill`/`replace_with_pill`; `selected_with_pills(\|id\| …)` maps ids back to wire text while `selected()` returns labels. Tests cover adjacent pills, multiline UTF-8, RTL pills (§10 tests replicate) | **Covered (restricted)** |
+| Bidi: logical caret/selection, visual pointer, Arabic End→Ctrl+Left bug (egui patch 0021) | Parley bidi levels; `display_map` bidirectional byte-offset mapping; `CaretMotion::Logical/Visual`; `Flow::Ltr/Rtl`, `forced_dir`; direction-key handling | Designed-in; regression replicated in §10 tests; live-keyboard verification still needed |
+| Emoji presentation (🆕, ♾️+FE0F) without text-font fallback (patch 0020) | Font fallback routes `is_emoji` runs (U+FE0F / default-emoji) to colour emoji faces; grapheme-aware | **Covered (restricted)** |
+| Undo checkpoints for programmatic rewrites (patch 0025) | `amend_text` preserves/coalesces undo through rewrites and IME commits; `undo_group`; bounded undo | **Strictly better** |
+| IME composition (CJK), idle IME events non-composing (HEAD commit) | Native IME bridges: macOS `NSTextInputClient`, Windows IMM32, Wayland `zwp_text_input_v3`, Android `InputConnection`, web sliding textarea; `ime.rs` + tests | Covered in source; per-OS live verification still required |
+| Inline custom emoji / game icons inside draft (atoms with images) | `El::pill_with_image` / `pill_inline_image` exist on the element side; `Mark::Pill` carries the id, app draws the image | Element-side covered; editor caret/geometry with image pills is the remaining spike (§11 Q2) |
+| Link-paste onto selection rewriting to `[label](url)` preserving undo | HTML clipboard import/export exists; the Discord-specific rewrite is app code over `replace_text_recorded`/`amend_text`, bounded by char limit | App-side work, no framework blocker expected |
+| `@silent` / `@time` leading-token behaviour, autocomplete interplay | App-layer state machines over the draft string (watch leading text, open dialog, replace range) | Unaffected by framework choice |
+| Spellcheck | `rune-spell` (Hunspell Linux); Serein already ships `spellbook` and `spelling.rs` | Either; keeping Serein's avoids a second stack |
+
+**Catch:** `rune-edit` is 16,667 LOC against egui `text_edit`'s 2,750. The
+extra surface is capability we want, but also API we must learn and track
+across rev bumps. The kill criterion for the composer spike is precise: if
+any case above requires forking `rune-edit`, the port recreates today's
+problem in a new place and should stop.
+
+## 6. Spike: timeline, virtualization, custom paint
+
+Serein timeline requirements (`crates/ui/src/timeline.rs`, 12.4k LOC) checked
+against Rune primitives and opencode-rune's proven `session-view`:
+
+- **Mixed-height rows with anchor preservation.** `virtual_rows(count,
+  estimated_row_height, …)` plus per-item `El::virtual_row_estimates`:
+  measured heights win forever; estimate drift never clears a measured row —
+  the exact anti-scroll-jump property Serein's estimator tests assert.
+  `virtual_rows_append_only` + `virtual_rows_version` gives the fast path for
+  appends and the explicit version bump for prepends/edits/deletes (Discord
+  history pagination).
+- **Date dividers / section headers.** `virtual_rows` sections with header
+  estimates — a designed-for feature, not a workaround.
+- **Selection surviving virtualization (today: egui patch 0024).** Rune's
+  virtual list has pinned-selection machinery (`Pins::Pinned`, stored source,
+  bounded collection stops at 10,000 unbuilt rows / 4 MiB). Covered.
+- **Hover toolbar overlapping the row above; context menus.** `anchored*`
+  popovers flip/clamp inside the window (`anchored_fit` scrolls long menus);
+  kit `context_menu` with nested WAI-ARIA navigation; `paint_order` and
+  portals. Placement overlapping the previous row is the one behaviour to
+  spike visually (§11 Q3).
+- **Custom paint (83 files use `ui.painter()` in Serein).** `Shape` ops
+  (fill/stroke/rect/triangles/gradients) are painted over the element fill,
+  under text — maps onto Serein's rect/text painting. `El::effect` + a
+  `Compositor` is the escape hatch for GPU-shaped work. The painful case is
+  gradient *text* (name styles in `name_styles.rs`, today `Shape::Vec`
+  layering); expect either `Live` gradient text colour or a small compositor
+  pass.
+- **Discord markdown rebuild (unavoidable, either way).** Kit markdown is
+  CommonMark/GFM: no spoilers, mention/channel pills, `<t:>` timestamps,
+  jumbo emoji. Serein's `markdown.rs` (parse + `Formatted`/`FormatCache` +
+  spoilers/pills/embeds rendering) must be reimplemented on Rune text layout.
+  This is the largest single work item in the port and is framework-shaped,
+  not framework-blocked.
+- **Growth stacks** (`GrowthSpec`): streaming/appending rows reveal without
+  re-layout storms; opencode-rune's timeline builds on these plus
+  `virtual_rows_version`.
+
+**Verdict:** covered as primitives; the risk is behavioural (anchoring feel,
+toolbar overlap, gradient text), which is why §10 includes a harness rather
+than a claim.
+
+## 7. Spike: voice, video, screen share, attachment media
+
+`rune-media` is ~128k LOC: audio output/mixer/devices, video playback,
+`NativeSurface` zero-copy surfaces, recorder, thumbnails, frame-clock
+synchronization.
+
+Recommended split:
+
+- **Adopt `rune-media` for presentation.** `NativeSurface` for voice tiles,
+  screen-share and camera preview; `Pixels` (dynamic RGBA, no view re-run)
+  as the universal fallback for CPU frames. Attachment video decode on Linux
+  can stay GStreamer (already built in the Flatpak manifest as
+  `gst-plugins-good-ximagesrc`) feeding either path; whether dmabuf import
+  works inside the Flatpak sandbox is the one open question (§11 Q4).
+- **Keep Serein-owned:** Discord voice transport (`discord-voice`), capture
+  gateways (camera, PipeWire screen share), DeepFilterNet. Audio *output*:
+  running cpal for voice and `rune-media` audio side by side is two stacks to
+  bound; default to keeping Serein's cpal path for voice playback unless the
+  spike shows otherwise. Media processing stays outside UI rendering and
+  audio callbacks per `AGENTS.md` on both stacks.
+- **Voice levels** map to `Live<T>` (zero view commits per level change),
+  replacing repaint-through-egui meter painting in `voice.rs`.
+- Zero-copy only pays if producers emit GPU handles (IOSurface / D3D shared
+  texture / dmabuf). If frames arrive as CPU bytes from GStreamer anyway,
+  presentation is parity with today — still fine, no loss.
+
+#### Q4 explained: `NativeSurface` vs `Pixels` (which frames, which copies)
+
+Discord voice/screen-share/camera and attachment video all end as *decoded
+frames* in some buffer. Presenting a frame means getting it onto the GPU as
+a texture the renderer can sample:
+
+- **`Pixels` (CPU path, always available):** the producer writes RGBA bytes
+  (`Pixels::set(w, h, bytes)`); Rune keeps a CPU-side atlas and uploads dirty
+  rows to the GPU each frame they change. Cost: one CPU→GPU copy per frame
+  plus the producer's own decode copy. Simple, works everywhere (Vulkan,
+  Metal, software), and bounded by frame size × fps. This is what Serein
+  does today with egui textures (plus patch 0029 for hidden updates).
+- **`NativeSurface` (zero-copy path):** the producer hands Rune a *GPU-native
+  handle* to a frame that already lives in GPU/driver memory — dmabuf fd on
+  Linux, `IOSurface`/`CVPixelBuffer` on macOS, D3D12 shared texture on
+  Windows — and Rune imports that handle directly (Vulkan external memory /
+  Metal texture / D3D shared handle) with **no CPU copy**. Cost: the
+  producer must *produce* GPU handles. On Linux that means the decoder must
+  emit dmabufs (GStreamer `gbm`/VAAPI/NVDEC paths can; a plain `appsrc` +
+  software decode cannot), and inside Flatpak the dmabuf must be importable
+  through `/dev/dri` (granted by `--device=dri`) with correct fences —
+  hence “unproven in-sandbox”.
+- **When it matters:** 1080p30 RGBA is ~25 MB/s of copies per stream; 4K
+  attachment playback or a 6-tile voice stage multiplies that. On desktop
+  GPUs this is noise; on mobile-Linux iGPUs/software Vulkan it is the
+  difference between smooth and janky, and it directly serves the Q10
+  <100 MB goal (no double-buffered CPU copies). It does **not** affect
+  correctness, only cost — which is why `Pixels` is an acceptable v1 and
+  `NativeSurface` is a measured follow-up once a dmabuf-producing decoder
+  path exists in-sandbox.
+
+**Verdict:** adopt presentation only; no protocol risk.
+
+## 8. Login webview and Servo
+
+**Servo is the wrong tool.** There is no Servo anywhere in Rune or
+opencode-rune, and there is no stable embeddable Servo library API comparable
+to `wry` (Servo embedding is a multi-quarter project with a build footprint
+that would dwarf Rune's inside the GNOME SDK). It is also unnecessary:
+Discord's hosted login needs current-web behaviour — `fetch` interception
+(Serein's 39-line `login-handoff.js` wraps `window.fetch` and observes
+same-origin `Authorization`), hCaptcha, QR pairing, passkeys/WebAuthn, MFA —
+which WebKitGTK already provides and Servo does not guarantee. “Media embed”
+is not a browser problem: Serein renders Discord embeds natively.
+
+Current Serein posture (unchanged by framework choice): temporary ephemeral
+webviews only (WKWebView / WebView2 / GTK WebKit6), pumped only during auth,
+top-frame scripts only, bounded capability + origin + length validation in
+Rust, no persistent storage (`docs/authentication.md`).
+
+What Rune offers instead: `native_view` hosting — a real `WKWebView` subview
+on macOS, child `HWND` on Windows, X11 child window / Wayland `wl_subsurface`
+on Linux — with honest v1 limits: GTK/WebKitGTK opens its own `wl_display`
+and is **not** supported inline on Linux; hosts hide when clipped/occluded;
+no programmatic Tab entry. For the x64 Flatpak-first scope, keep the current
+separate ephemeral GTK window and pump it only during auth alongside Rune's
+winit loop (coexistence spike, §11 Q5). Embedded `WKWebView` via
+`native_view` is possible later polish on macOS.
+
+## 9. i18n: stay on Fluent (owner decision Q6)
+
+**Decision: stay on Fluent.** `rune-i18n` was evaluated (below, retained as
+the record) and rejected for this port: Serein's 15 Fluent catalogs, the
+“every English message formats in every catalog” test, and translator
+context notes all favour not migrating; Fluent is framework-agnostic and the
+Rune UI can call `fluent-templates` exactly as the egui UI does. Revisit
+only if reactive locale switching becomes a product requirement.
+
+Serein today: 15 locale folders, `en-US/main.ftl` 5,476 lines / 2,960
+messages, Fluent via `fluent-templates`. Usage is shallow: no terms, no
+attributes, `{ $name }` interpolation, ~20 plural/select sites. That converts
+cleanly, but migration is its own change and must not ride along with the
+framework swap:
+
+1. Ship the Rune UI on Fluent first (framework-agnostic; keeps the existing
+   “every English message formats in every catalog” test green).
+2. Convert FTL → flat JSON per locale (`rune-i18n` codegen): `{ $name }` →
+   `{{name}}`, plural selects → CLDR category keys (`base.one`/`base.other`).
+   Scripted conversion; ~2,960 keys × 15 locales.
+3. Gains: compile-time-checked keys (typo fails the build — stricter than
+   today), reactive locale switching via `Tracked` invalidation, ICU4X
+   CLDR plural/number/list formatting.
+4. Losses to pre-empt: Fluent `# Context:` translator notes have nowhere to
+   live in flat JSON (keep them as a JSON sidecar or drop — Q6); `rune-i18n`
+   silently falls back to the source locale for missing keys, so the
+   completeness test must be re-expressed explicitly or the guarantee
+   evaporates; ICU4X data adds build weight on native.
+
+Recommendation (superseded by Q6): ~~try `rune-i18n` after parity~~ — stay on
+Fluent; the analysis above stands as the evaluated alternative.
+
+### Extensions SDK weight
+
+Owner asked how to weight extensions compatibility: **2/10 as a decision
+driver, 6/10 as scheduled work.** `crates/extensions` (~6,172 LOC: manifest,
+capabilities, wasmi plugin runtime, themes, validation) is egui-free and
+ports as-is. The cost is the UI glue (~22k LOC in
+`crates/ui/src/extension_*.rs` + `apps/desktop/src/extension*.rs`): themes →
+Rune theme/Kit palettes, tweaks → style flags, actions/menus → Rune commands
+and kit menus. Psychoscript JS plugins are a *different authoring surface*
+(hot-reload, 250 ms budgets, 64 MB heap) — a product decision about extension
+authors, not a framework consequence; two plugin systems (Wasm + JS) is a
+maintenance smell. With a feature-frozen parallel UI, the Rune UI can ship
+with extensions gated off initially, which removes even the residual risk
+from the critical path.
+
+## 10. Responsive / mobile-compatible layout (owner requirement)
+
+Serein today has **no narrow layout**. The desktop layout is fixed:
+72px server rail + 240px channel sidebar (resizable) + conversation + 240px
+member list, minimum window 600×520 (relaxed only to fit smaller displays).
+At 360px wide the app is simply unusable; there is no breakpoint, no drawer,
+no touch-specific behaviour, and hover is assumed everywhere (hover toolbars,
+quick reactions on hover, Shift-hover variants).
+
+Mobile Linux (Phosh, postmarketOS-class devices, Librem-like hardware,
+small tablets in portrait) adds: portrait viewports ~360×640 CSS px, touch as
+primary input, no hover, no right-click, software rendering often, limited
+RAM, and platform on-screen keyboards. The requirement is therefore twofold:
+(a) narrow windows on desktop, (b) genuinely usable touch layouts on mobile
+Linux.
+
+What Rune/opencode-rune already prove:
+
+- **A narrow machine exists and is proven.** opencode-rune's
+  `features/narrow` implements a `<768px` breakpoint (plus touch-landscape
+  retention below 500px height), conversation edge-to-edge, drawers for tabs
+  and “More” panels, 240/200ms slide presence, and scroll-preserving crossing
+  effects — built on Rune's `machine` state machines, exactly our idiom.
+  We would reimplement the *shape* (Mode/View/Drawer machines) for Discord
+  surfaces, not import the crate.
+- **Kit shell primitives:** `SplitView` with `PaneState` (dock/peek/closed),
+  `SidebarPeek` (edge-peek a closed sidebar over content), `scale_with_width`
+  (panes scale/fade as width shrinks), navigation stacks. These map onto:
+  server rail → bottom bar or drawer at narrow widths; channel sidebar →
+  drawer; member list → overlay sheet.
+- **Touch is a first-class pointer kind** (`PointerKind::Touch/Pen/Mouse`,
+  `PointerMetrics`, touch-hold, drag, haptics via `Tx::haptic`), and kit ships
+  `SwipeRow` (leading/trailing swipe actions, swipe-to-menu) designed for
+  rows including virtualized ones — directly applicable to message rows
+  (swipe → reply/react) and DM/channel rows.
+- **Zoom/scale:** Rune has app zoom (window points over zoom) which the
+  narrow machine consumes; Serein's reading zoom (`ctx.zoom_factor()`,
+  50–150%) maps onto it.
+
+What Rune does **not** give us, and we must design (Q7–Q9):
+
+- Serein's surface inventory at narrow widths: server rail (collapse to
+  leading button opening a drawer, or bottom tab bar?), channel sidebar
+  (drawer; categories collapse), timeline (full-width; hover toolbar →
+  long-press actions / selection mode), composer (sticky bottom, emoji/sticker
+  picker as sheet, autocomplete above keyboard), voice stage (tiles stack),
+  settings (single-column stack instead of two-pane), profile popouts
+  (full-screen sheets), search (full-screen with filters sheet).
+- Hover-dependent affordances must get touch equivalents: quick reactions →
+  long-press or swipe; message hover toolbar → long-press menu; unread pills
+  and badges stay visual.
+- On-screen keyboard behaviour: composer must resize/avoid covered content
+  (Wayland text-input/input-method interplay); virtual-list anchoring must
+  survive viewport shrinks.
+- Minimum sizes: the 600×520 desktop minimum must become mode-dependent
+  (narrow mode allows ~320px wide), and window-placement persistence must not
+  fight mobile compositors (Phosh controls placement; Wayland already gives
+  no global coordinates — `docs/platform-support.md`).
+
+Performance on mobile-class hardware (software GL/Vulkan, 3–4 GB RAM) is an
+open measurement, not an assumption: Windfoil GPU text and 128-byte instanced
+quads are GPU-friendly, but cold-start and scroll should be measured on real
+or emulated low-end targets before claiming mobile support (Q10).
+
+**Recommendation:** design the narrow layout as part of the Rune UI from its
+first commit (not retrofitted), modelled on the opencode-rune narrow machine
+shape (Mode machine + View machine + navigation presence), with Serein
+surfaces substituted. Owner decisions refine the shape (Q7–Q9):
+
+- **Navigation (Q7):** follow Discord Mobile — at narrow widths the server
+  rail + channel list become a *page* you go back from the chat page to
+  (navigation stack), like Settings becoming the main page. Not drawers over
+  columns. Kit's navigation-stack primitives fit this better than
+  `SplitView` peeks at phone widths.
+- **Touch (Q8):** long-press (`El::on_long_press`, 0.5s default) plus
+  message-row swipe (kit `SwipeRow`) from the start.
+- **Breakpoint (Q9): 500px.** This is *narrower* than opencode-rune's
+  768px: a 600px window (Serein's current desktop minimum is 600×520) stays
+  in wide mode. Consequence: between 500–768px we show the full desktop
+  columns compressed (sidebar/members must shrink or hide by width steps,
+  not by mode), and only below 500px do we switch to the stacked
+  page-navigation layout. The `narrow_mode` spike uses 768px because that is
+  opencode-rune's constant; changing it to 500px is a one-constant change in
+  the replicated machine and does not affect the spike's conclusions, but
+  the *intermediate* 500–768px behaviour is new design work (stepped column
+  hiding) not covered by the spike.
+
+## 11. Spike tests created with this RFC
+
+Runnable harnesses live in `tools/rune-spikes/` (not part of the shipped
+workspace; they depend on the vendored Rune tree once vendoring lands, and on
+the upstream checkout until then). They assert the load-bearing assumptions
+above **without a display** (workspace rule: synthetic/offline only):
+
+1. `composer_pills` — `TextEdit` pill insert/copy/undo semantics:
+   atomic caret stepping, whole-pill delete, `selected_with_pills` wire-text
+   mapping, undo coalescing through `amend_text`, RTL pill copy.
+2. `timeline_virtual` — `virtual_rows` behaviour via `Runtime` headless
+   frames: append-only fast path, version-bump prepend/anchor preservation,
+   per-item estimates vs measured heights, section headers (date dividers),
+   pinned selection surviving virtualization.
+3. `narrow_mode` — breakpoint machine replication (768px / touch-landscape
+   500px) + `Runtime` at 360px vs 1120px widths: layout mode correct, no
+   zero-height collapse, composer still reachable.
+4. `inline_images` — image pills in the editor (`pill_inline_image`) and in
+   timeline text (`El::inline_image`, kit `Markdown::emoji`): atomicity,
+   wire-text retention, missing-image fallback.
+5. `discord_markdown` — Discord featureset inventory on kit Markdown:
+   spoilers, mentions, `<t:>` timestamps, `<:name:id>` emoji, jumbo,
+   vs expressibility via Serein spans/`inline_image`.
+6. `hover_toolbar` — root-mounted `El::anchored(Top)` overlapping toolbar
+   inside a virtualized scroll, top-row flip/clamp, exit transition;
+   long-press wired on rows.
+
+Each harness states its kill criterion in its header. Failing a kill
+criterion is a successful spike result (it tells us to stop or narrow scope).
+
+### Results (run 2026-12-12, x86_64 host, no display, Rune `be0b669b`)
+
+All three harnesses pass. This is **evidence, not proof**: headless
+`Runtime` tests exercise layout, hit keys and the editor model without a
+window, GPU surface, or live IME — per-OS live verification remains open
+(§5, §6).
+
+- `composer_pills`: **PASS** (9/9). Pill wire mapping
+  (`hey @sam in #general!` ⇄ `hey <@42> in <#7>!`), caret snapping out of a
+  pill interior, whole-pill replacement, adjacent Arabic/Hebrew/Japanese
+  pill copy, `amend_text` undo coalescing with no lowercase intermediate,
+  emoji clusters (`🆕`, `♾️`) editing whole. No `rune-edit` fork needed for
+  these cases; the kill criterion is not triggered. Caveat: the bidi caret
+  case is exercised at the model/copy level, not with a live Arabic keyboard
+  (the Serein patch-0021 scenario needs a device/VM pass before parity).
+- `timeline_virtual`: **PASS** (4/4). 5,000-row mixed-height timeline builds
+  40 rows initially (window + overscan only), sticks to the bottom tail on
+  load, prepends 60 history rows with the reader row anchored in place,
+  and appends building 1 row. This matches the properties Serein asserts in
+  `mixed_height_virtualization_visits_only_viewport`; the Discord markdown
+  rebuild (§6) is still the cost centre, not virtualization.
+- `narrow_mode`: **PASS** (12/12). The 768px / touch-landscape <500px
+  machine classifies desktop, phone portrait, phone landscape, short desktop
+  windows and tablet correctly; a Serein-shaped shell at 1120px shows
+  rail/sidebar/members/composer, and at 360×640 shows no side columns with
+  the composer reachable and the conversation at 592pt height (no flex
+  collapse). It does **not** prove touch input, IME-avoidance, or on-device
+  performance — those are Q8–Q10 (now partly answered, §1/§10).
+- `inline_images`: **PASS** (5/5). Editor pills keep wire text
+  (`cast <:wave:42> now @game`) while drawing images by id; a pill with no
+  registered image keeps its label (chip fallback, no text loss); timeline
+  `inline_image` and kit shortcode emoji both mount. Custom emoji/game icons
+  are structural (Q2) and are expressible without forking `rune-edit`.
+  Caveat: geometry was asserted by element presence/labels, not pixels —
+  baseline alignment and line-growth need a visual `--snap` pass.
+- `discord_markdown`: **inventory** (expected gaps confirmed). Kit Markdown
+  renders GFM core (task list/table present) but Discord syntax degrades to
+  literal text: mentions, spoilers, `<t:>` timestamps and `<:name:id>`
+  custom emoji are **absent** (kit's emoji hook is `:shortcode:` only).
+  Crucially the probe proves the rebuild path: `El::inline_image` over a
+  Discord emoji range mounts fine, so a Serein renderer on Rune spans +
+  `pill_with_image`/`inline_box` is expressible. Cost centre remains §6:
+  reimplementing `markdown.rs` semantics (spoiler scoping, jumbo,
+  mention colours, link pills) on Rune text.
+- `hover_toolbar`: **PASS** (5/5) after two spike corrections (anchor gap
+  sign; `Transition` exit semantics). A root-mounted
+  `anchored(row, Top, End)` toolbar paints above its virtual row
+  (y=303.75 vs row y=320), flips inside the window at the top row
+  (y=64, not off-screen), and unmounts only after its exit transition
+  settles (`exiting=true` → gone). Overlapping placement (Q3) is expressible
+  without a compositor. Long-press handler compiles/wires on rows;
+  gesture timing itself needs a windowed pass.
+
+## 12. Package/build consequences (x64 Flatpak first)
+
+- Vendor Rune as a tracked subtree (like `vendor/egui`): path deps, offline
+  `cargo vendor --locked` in Flatpak prep unchanged; `build.py`'s
+  `git ls-files` copy includes it automatically. Drop the vendored
+  `rust-toolchain.toml`; keep Serein's 1.100.1 pin (verified compatible).
+- Trim Rune features for Flatpak (opencode-rune's
+  `default-features=false, features=["hunspell","media"]` is the template);
+  keep WebKitGTK 6.0 + GStreamer modules from the GNOME runtime/SDK as today.
+- Later formats (AppImage/deb/rpm, then Windows/macOS) are downstream of the
+  same vendored tree; each needs re-validation of platform quirks Serein
+  already solved on egui (Windows Intel-Vulkan workaround, DWM corners,
+  caption-button hit testing, ad-hoc codesign).
+
+## 13. Owner answers (2026-12-12) and remaining unknowns
+
+- **Q1 build budget:** measure first; ≤130% of egui Serein build time is
+  fine. Measured cold builds exceed this on the 3 GB spike host (§3, J1);
+  judgement deferred to a like-for-like Flatpak-builder measurement.
+- **Q2 composer images:** structural — explore immediately (done, §11 spike 4).
+- **Q3 hover toolbar:** overlapping placement is correct (Discord UX);
+  spiked (§11 spike 6).
+- **Q4 video import:** explained in §7 (`Pixels` copies vs `NativeSurface`
+  zero-copy); owner decision pending after explanation.
+- **Q5 login:** `native_view` hosting + separate ephemeral GTK window on
+  Linux is fine (§8). Pre-existing question whether WebKitGTK renders on
+  the current login path is separate.
+- **Q6 i18n:** stay on Fluent (§9).
+- **Q7 narrow navigation:** Discord Mobile model — rail + channel list as a
+  back-navigable page (§10).
+- **Q8 touch:** long-press + message swipe first (§10).
+- **Q9 breakpoint:** 500px (§10; implies stepped column hiding 500–768px).
+- **Q10 memory:** ideal <100 MB consistently (today 100–300 MB); iterate,
+  don't gate.
+- **Q11 extensions:** port the UI glue; Wasm plugins stay (§9).
+- **Q12 upstream:** local-only iterations on `KiKaraage/Serein` branch
+  `rune`; docs as journal; local `rune-edit`/`rune-text` patches allowed,
+  upstream reports only when absolutely needed and proven.
+
+Remaining unknowns (not owner questions — evidence gaps): like-for-like
+release build time/size on the Flatpak builder (Q1); dmabuf import inside
+Flatpak (Q4); visual `--snap` geometry for image pills (spike 4 caveat);
+windowed gesture/IME passes (spikes 1, 3, 6 caveats); Discord markdown
+rebuild estimate (§6).
+
+## 14. Recommendation
+
+Proceed, in this order, honouring the kill criteria in §11:
+
+1. Vendor Rune (pinned rev, Serein toolchain) behind the Flatpak x64 build;
+   prove a linked `hello`-class binary and `--snap`/`--tree` run in the
+   builder environment (Q1 evidence).
+2. Composer spike (§5 cases as tests). Kill: any case needs a `rune-edit` fork.
+3. Timeline spike (§6) including Discord markdown rebuild estimate. Kill:
+   anchoring/toolbar-overlap fights the layout model.
+4. Login coexistence spike on Linux (§8). Kill: loop conflicts force a
+   sidecar process.
+5. Build the parallel Rune UI shell-first with the narrow machine (§10)
+   designed in from the first commit; Discord markdown and member/voice
+   surfaces follow; `rune-i18n` conversion and extensions glue after parity.
+
+The honest framing: we exchange a small, slow, PR-accepting upstream plus 31
+own patches for a fast, pre-release, no-PR upstream plus pinned-rev churn —
+and we gain a text editor, virtual list, headless tooling, and a narrow-mode
+machine that egui would require us to invent. On this repo's evidence
+(composer and timeline primitives are designed-in, not adapted), that trade
+is favourable **if** the spikes in §11 pass and the owner accepts Q1/Q12.
+
+## Appendix: port journal (local `rune` branch only, per Q12)
+
+Append-only notes; newest last. No upstream reports filed from this work.
+
+### J1 — 2026-12-12: workspace exclusion + build-budget measurement
+
+- Adding `tools/rune-spikes` broke every shipped cargo command:
+  `tools/*` glob in the root workspace picked up the spike crate's own
+  `[workspace]`. Fixed with `exclude = ["tools/rune-spikes"]` in the root
+  `Cargo.toml` (the only shipped-workspace change in this branch so far).
+  Lesson: spike crates must always be excluded or live outside `tools/*`.
+- Cold-build measurement (2 cores, 3 GB RAM, fresh target dirs):
+  egui `check -p ui` 3m01s; Rune `hello` check 6m43s, debug link 18m55s
+  (319 MB binary). Warm incremental checks are ~seconds both sides.
+  `hello --snap`/`--tree` verified headless (12 instances, GPU init 1.6s
+  cold on this host). Q1 verdict deferred to the Flatpak builder (§3).
+- First spike build also proved the five `[patch.crates-io]` fork entries
+  are load-bearing for resolution, not ceremony (§3).
+### J2 — 2026-12-12: parallelisation rules for implementation
+
+Owner direction: yes, use parallel subagents for implementation lanes
+(read-heavy spikes, surface-by-surface UI work, docs/journal), because the
+port is long-running. Cargo is the exception: **one cargo build/check/link
+at a time on this host.** Reasons, measured this session: 2 cores / 3 GB RAM;
+parallel cargo invocations contend for the same `target` lock, thrash RAM
+during links (hello debug link alone is a 319 MB binary in a 5.8 GB target
+dir), and corrupt timing measurements. Rules:
+
+- Subagents may read, edit disjoint files, and run non-cargo checks in
+  parallel. Any `cargo build/check/test/run` goes through a single queue;
+  if a build is running, wait — do not start a second.
+- Build-budget measurement (Q1) is invalid under parallel load; run it
+  alone, with the command/host/profile recorded.
+- On a bigger builder (Flatpak CI), revisit: parallel cargo is fine there
+  once RAM ≥ link requirements; keep the recorded timings comparable.
+### J3 — 2026-12-13: spike 6 windowed pass + Q1 like-for-like cold builds
+
+**Spike 6 driven pass (headless `Runtime`, no display exists on this host;
+Xvfb present but unused — the offscreen renderer is the deterministic path):**
+pointer-move hover sets the hovered row (row 3 via measured rect); touch
+hold fires long-press between 0.49s (no) and 0.55s (yes), matching the 0.5s
+default; a 100pt touch drag records `swiped=right` via `drag.dx`. PNG snaps
+via `Renderer`+`Offscreen`+`write_png`: hovered frame shows `react`/`reply`
+overlapping above message 3 (visually confirmed); the rest-state snap in
+the same run came back black — recorded honestly as a snap-harness/settle
+question (earlier `hello --snap` repeated reliably), not a framework
+finding. 10/10 assertions pass.
+
+**Q1 measurement (serial, same host: 2 cores, 3.8 GB RAM, fresh target
+dirs, dev profile, `cargo check`):**
+
+| Build | Cold time | Target dir | Warm recheck |
+|---|---|---|---|
+| egui `cargo check -p ui` (Serein UI crate) | 3m03s wall / 3m01s cargo | 1.4 GB | 3.6s |
+| Rune default features (`hello` example) | 7m47s wall / 7m43s cargo | 1.5 GB | 3.0s |
+| Rune trimmed (`default-features=false` + accessibility, dbus, hunspell, media, png, x11) | 6m54s wall / 6m42s cargo | 1.8 GB | 1.0s |
+
+Ratio: Rune cold check is **2.2–2.5×** the egui UI-crate check — over the
+owner's 130% budget on this host, *before* any Serein UI code exists on
+Rune. Caveats that cut both ways: (a) 3 GB RAM host, link unmeasured here
+(check only; earlier debug link of `hello` was 18m55s); (b) egui number is
+the `ui` crate with warm registry deps, Rune number is the whole framework
+from a bare binary — the honest denominator (full Serein-on-Rune vs full
+Serein-on-egui) does not exist yet; (c) feature trimming barely moved the
+check time (framework core dominates: rune-text, rune-render, rune-gpu,
+rune-kit-core). Warm incremental iteration is at parity (seconds).
+Disk note: host at 91% (19 GB free) after target dirs; cleaned up after.
+Verdict: **Q1 gate not yet passable on this evidence; re-measure on the
+Flatpak builder with the real UI crate before large-scale writing.**
+
+### J4 — 2026-12-13: Rune vendored, spikes repointed green, Q1 gate shell measured
+
+**Vendoring (milestone 1a).** Rune is now vendored under `vendor/rune/`
+(tracked-tree copy, not a submodule) at the pinned full SHA
+`be0b669b885086a0d3000b19c61b16df40f912b8`: the 22-crate dependency closure
+of `rune` + `rune-edit` + `rune-kit-core[markdown]` plus upstream's ten
+`vendor/` fork/adapter trees (the five patched forks — `winit`, `wgpu-hal`,
+`naga`, `sctk-adwaita`, `parley_engine` — wired as path patches in the new
+vendored root manifest, and the patched AccessKit adapters /
+`tiny-skia-path` which upstream already path-depends). Upstream
+`rust-toolchain.toml` (1.99.1) was not copied; Serein's 1.100.1 pin builds
+the tree (verified). Upstream crates outside the closure
+(`rune-cli`, `rune-i18n`, `rune-kit`, `rune-psychoscript`, …), `examples/`,
+`themes/`, `www/`, and `tools/` were not vendored. Serein edits inside the
+tree are confined to the new root `Cargo.toml` and removing
+`rune-theme-opencode` from `rune-kit-core`'s dev-dependencies (theme crate
+not vendored); provenance and the bump procedure are in
+`vendor/rune/SEREIN-PATCH.md`. `tools/rune-spikes` now points at
+`vendor/rune/...` (README updated); all six spikes were re-run against the
+vendored tree and stay green with identical assertions (composer 9/9,
+timeline 4/4, narrow 12/12, inline_images 5/5, discord_markdown inventory
+unchanged, hover_toolbar 10/10).
+
+**Gate shell (milestone 1b).** `tools/rune-shell` (standalone workspace,
+excluded from the shipped build like the spikes) is the smallest linked
+Rune binary: one window/page, trimmed features
+(`default-features = false` + accessibility, dbus, hunspell, media, png,
+x11 — the opencode-rune template plus png/x11 for headless tooling). It
+already encodes the settled responsive rules: 500px narrow breakpoint,
+stepped hiding 500–768px (members hide first, sidebar narrows below 640px),
+Discord-Mobile page navigation below 500px, azure `#1a72e8`. Verified
+headless: 3/3 `Runtime` unit tests, `--tree OUT.json` shows
+rail/sidebar/members/conversation/composer at 1120px, `--snap` renders a
+PNG (exit 0, 44 instances).
+
+**Q1 measurement (milestone 1c, serial, this host: 2 cores, 3.7 GB RAM,
+fresh target dirs, dev profile, toolchain 1.100.1):**
+
+| Build | Cold time | Target dir | Binary |
+|---|---|---|---|
+| egui `cargo check -p ui` | 2m58s | 1.4 GB | — |
+| Rune shell `cargo check` (trimmed) | 6m19s | 1.8 GB | — |
+| Rune shell `cargo build` (check + link) | 25m15s | 12 GB (build) | 1.2 GB debug |
+| egui `cargo build -p serein` | — (cannot run here) | — | — |
+
+Ratio (cold check): Rune trimmed shell is 2.12× the egui `ui` crate —
+still **over the owner's 130% budget** on this host, essentially unchanged
+from J3 (feature trimming again barely helps; the framework core
+dominates). Warm incremental rechecks are parity (Rune 2.4s, egui 3.1s).
+The egui full-binary cold build could not be measured on this host:
+`gdk4-sys` needs GTK ≥ 4.10, which exists only inside the GNOME 51 Flatpak
+SDK (`~/.local/share/flatpak/runtime/org.gnome.Sdk/.../gtk4.pc`), not on
+the host — so no honest linked-binary denominator exists here, and the
+25m15s Rune link above (1.2 GB debug binary, ~1.8 GB peak RSS) has no
+egui counterpart on this machine. The only other linked T3 environment
+(`X230`) is unreachable. Disk: host hit 91% (19 GB free) mid-measurement
+with spike/shell target dirs present; cleaned to 35 GB free (82%) after;
+≥15 GB free rule held at every stop point.
+
+**Verdict: Q1 gate FAILS on the available evidence** (2.12× cold check vs
+the 130% budget, on a RAM-starved 2-core host with no linked egui
+denominator and no bigger builder reachable). Per the milestone-1 rule,
+mass UI writing stops here pending the owner's decision: accept the
+overage, reduce scope (e.g. Flatpak-builder-only measurement on ≥16-core /
+≥16 GB hardware), wait for upstream perf, or stay on egui. The vendored
+tree, repointed spikes, and gate shell are in place so any of those paths
+resumes without redoing 1a/1b.

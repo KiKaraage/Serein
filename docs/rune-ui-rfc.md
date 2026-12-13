@@ -1091,3 +1091,20 @@ packaging decision; the shipped egui Flatpak build must stay green
 throughout (the shell is not shipped yet, so the safe step is: prove
 the vendored tree survives `git ls-files` copy + offline `cargo vendor`
 for the shell graph, without touching the shipped manifest's build).
+
+### J15 — 2026-12-13: Flatpak offline proof for the vendored tree + shell graph
+
+Proved the packaging mechanics without touching the shipped manifest:
+`packaging/flatpak/build.py` copies tracked files via `git ls-files
+--stage` (skipping gitlinks, refusing symlinks). Running that exact copy
+into a scratch tree: all 7,040 `vendor/rune` files (135 MB, no symlinks,
+mode 100644) and the shell sources copy cleanly. `cargo vendor --locked`
+succeeds for **both** graphs in the copied tree — shipped (1.2 GB vendor
+dir) and shell (832 MB) — and the shell then passes `cargo check
+--offline` with `CARGO_NET_OFFLINE=true` and a fresh empty `CARGO_HOME`,
+i.e. the Rune graph builds from the tracked tree + vendor dir alone,
+exactly the Flatpak builder shape. No `build.py` change yet: the shipped
+Flatpak still builds the egui app; wiring the shell in waits for the
+packaging decision (promote the shell into the shipped build vs a
+separate Rune manifest), which is a release-surface call, not a spike.
+Disk: probes cleaned, host back above 25 GB free.

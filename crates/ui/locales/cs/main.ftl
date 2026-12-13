@@ -5426,3 +5426,10 @@ timeline-folded-messages-hide =
         [one] Skrýt zprávu
        *[other] Skrýt zprávy
     }
+
+# Rune shell navigation (docs/rune-ui-rfc.md milestone 4).
+rune-nav-servers = Servery
+rune-nav-chat = Chat
+rune-nav-settings = Nastavení
+rune-nav-message-placeholder = Zpráva
+rune-nav-reveal-spoiler = Zobrazit spoiler

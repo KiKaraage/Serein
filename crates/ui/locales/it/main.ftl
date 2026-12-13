@@ -5401,3 +5401,10 @@ timeline-folded-messages-hide =
         [one] Nascondi messaggio
        *[other] Nascondi messaggi
     }
+
+# Rune shell navigation (docs/rune-ui-rfc.md milestone 4).
+rune-nav-servers = Server
+rune-nav-chat = Chat
+rune-nav-settings = Impostazioni
+rune-nav-message-placeholder = Messaggio
+rune-nav-reveal-spoiler = Rivela spoiler

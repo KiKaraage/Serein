@@ -955,3 +955,34 @@ build (bounded 8 KiB input, window-only rows); wiring the cache through
 `&S`-only lazy row builders needs memo-lifetime work, noted so the
 duplicate path is not mistaken for the design. Height estimates still
 use the simple line estimator (embeds/attachments are milestone 4).
+
+### J10 — 2026-12-13: milestone 4 (part 1) hover toolbar, swipe, spoiler reveal, Fluent
+
+**Hover toolbar (Q3).** Rows carry `on_hover` → `hovered` id; the
+conversation root mounts `El::anchored(msg-<id>, Side::Top, Align::End, 0)`
+toolbar (react/reply stubs) — the spike-6 root pattern, overlapping the
+previous row. Headless test proves the toolbar rect sits above its row.
+Long-press still opens the message menu; swipe-right (>60pt drag) now
+records a `reply_to` target and shows a reply bar stub (spike-6 drag
+pattern, `Phase::Up` gated).
+
+**Spoiler reveal.** Bounded reveal store `Vec<(Id, region)>` (512 cap,
+FIFO eviction) on `App`; rows clear `style.spoiler` for revealed regions
+before render (widths preserved, no reflow). The long-press menu lists
+`Reveal spoiler` buttons per concealed region of the target message.
+Scene `spoiler` reveals region 0 of the last message for headless proof.
+
+**Fluent (Q6).** Stayed on Fluent. Shell strings now go through
+`tools/rune-shell/src/i18n.rs`: a miniature of the shipped loader
+(one bundle per language — adding all 15 catalogs to one bundle errors
+with `Overriding` on every message, proven; active bundle en-US this
+milestone, system detection with the settings page). Five new keys
+(`rune-nav-servers/chat/settings`, `rune-nav-message-placeholder`,
+`rune-nav-reveal-spoiler`) added to **all 15 catalogs**, translated.
+Shipped completeness tests still pass (5/5 i18n); shell tests assert
+every catalog parses and carries the keys.
+
+**Verified.** 16/16 shell tests (incl. hover-overlap rect assertion).
+Remaining milestone-4 surfaces: members/profiles polish, voice stage
+(`Pixels` presentation), forum, search, settings page (incl. language
+detection), embeds/attachments, extensions glue, strike compositor.

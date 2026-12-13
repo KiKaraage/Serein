@@ -5454,3 +5454,10 @@ timeline-folded-ignored-messages = { $count } tin nhắn bị bỏ qua
 timeline-folded-messages-show = Hiện tin nhắn
 # Context: folded_messages
 timeline-folded-messages-hide = Ẩn tin nhắn
+
+# Rune shell navigation (docs/rune-ui-rfc.md milestone 4).
+rune-nav-servers = Máy chủ
+rune-nav-chat = Trò chuyện
+rune-nav-settings = Cài đặt
+rune-nav-message-placeholder = Tin nhắn
+rune-nav-reveal-spoiler = Hiển thị spoiler

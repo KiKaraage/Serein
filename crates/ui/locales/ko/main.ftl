@@ -5418,3 +5418,10 @@ timeline-folded-ignored-messages = 무시한 메시지 { $count }개
 timeline-folded-messages-show = 메시지 보기
 # Context: folded_messages
 timeline-folded-messages-hide = 메시지 숨기기
+
+# Rune shell navigation (docs/rune-ui-rfc.md milestone 4).
+rune-nav-servers = 서버
+rune-nav-chat = 채팅
+rune-nav-settings = 설정
+rune-nav-message-placeholder = 메시지
+rune-nav-reveal-spoiler = 스포일러 표시

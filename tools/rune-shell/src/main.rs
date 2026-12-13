@@ -29,11 +29,12 @@
 
 #![forbid(unsafe_code)]
 
+mod i18n;
 mod markdown;
 
 use rune::{
-    AppSpec, Color, Cx, El, GrowthSpec, PointerEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
-    memo, row, text, text_input,
+    Align, AppSpec, Color, Cx, El, GrowthSpec, Phase, PointerEvent, ScrollSpec, Side,
+    TextEdit, TextStyle, Tx, col, el, memo, row, text, text_input,
 };
 use std::borrow::Cow;
 
@@ -74,6 +75,13 @@ struct App {
     /// shell executes them); newest last, capped by item count.
     command_log: Vec<String>,
     menu_for: Option<model::Id>,
+    /// Row under the pointer (hover toolbar anchor, spike 6 pattern).
+    hovered: Option<model::Id>,
+    /// Revealed spoiler regions: (message id, region) pairs, bounded.
+    revealed: Vec<(model::Id, u8)>,
+    /// Last swipe-to-reply target (message id); the composer reply bar is a
+    /// milestone-4 surface, this records the gesture outcome headlessly.
+    reply_to: Option<model::Id>,
 }
 
 impl Default for App {
@@ -105,6 +113,9 @@ impl App {
             draft: TextEdit::new("").rich(),
             command_log: Vec::new(),
             menu_for: None,
+            hovered: None,
+            revealed: Vec::new(),
+            reply_to: None,
         }
     }
 
@@ -143,12 +154,28 @@ impl App {
         self.draft = TextEdit::new("").rich();
     }
 
+    fn reveal_spoiler(&mut self, message: model::Id, region: u8) {
+        if !self.revealed.contains(&(message, region)) {
+            self.revealed.push((message, region));
+            if self.revealed.len() > 512 {
+                self.revealed.remove(0);
+            }
+            self.core.revision += 1;
+        }
+    }
+
     fn apply_scene(&mut self, name: &str) {
         match name {
             "channels" => self.page = Page::Channels,
             "settings" => self.page = Page::Settings,
             "menu" => {
                 self.menu_for = self.core.timeline.iter().next_back().map(|m| m.id);
+            }
+            "spoiler" => {
+                let last = self.core.timeline.iter().next_back().map(|m| m.id);
+                if let Some(id) = last {
+                    self.reveal_spoiler(id, 0);
+                }
             }
             _ => {}
         }
@@ -353,13 +380,35 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                     // so the memo closure needs no State borrow.
                     let core = &a.core;
                     let resolve = |style: &markdown::Style| resolve_token(core, &shared, style);
-                    let body = markdown::render(&markdown::Formatted::parse(&shared.content), resolve);
+                    let mut parsed = markdown::Formatted::parse(&shared.content);
+                    for (mid, region) in &a.revealed {
+                        if *mid == shared.id {
+                            for (_, st) in &mut parsed.spans {
+                                if st.spoiler == Some(*region) {
+                                    st.spoiler = None;
+                                }
+                            }
+                        }
+                    }
+                    let body = markdown::render(&parsed, resolve);
                     memo(format!("msg-{}", id.0), (id.0, rev), move || {
                         col()
                             .key(format!("msg-{}", id.0))
                             .w_full()
                             .child(text(shared.author.name.clone()).key("author"))
                             .child(body.key("body"))
+                            .on_hover({
+                                let id = shared.id;
+                                move |a: &mut App| a.hovered = Some(id)
+                            })
+                            .on_drag({
+                                let id = shared.id;
+                                move |a: &mut App, drag: &mut rune::Drag, _tx: &mut Tx| {
+                                    if drag.phase == Phase::Up && drag.dx > 60.0 {
+                                        a.reply_to = Some(id);
+                                    }
+                                }
+                            })
                             .on_long_press({
                             let id = shared.id;
                             move |a: &mut App, _ev: PointerEvent, _tx: &mut Tx| a.menu_for = Some(id)
@@ -390,13 +439,58 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                 .on_submit(|a: &mut App, tx: &mut Tx| a.submit_draft(tx)),
         );
     let mut body = col().key("conversation").grow(1.0).child(scroll).child(composer);
+    if let Some(target) = s.hovered {
+        // Root-mounted anchored toolbar overlapping the row above (spike 6):
+        // escapes the scroll clip, flips inside the window at the top row.
+        body = body.child(
+            row()
+                .key("hover-toolbar")
+                .anchored(format!("msg-{}", target.0), Side::Top, Align::End, 0.0)
+                .children([
+                    el().key("tb-react").w(40.0).h(28.0).child(text("react")),
+                    el().key("tb-reply").w(40.0).h(28.0).child(text("reply")),
+                ]),
+        );
+    }
     if let Some(target) = s.menu_for {
+        let concealed: Vec<u8> = s
+            .core
+            .timeline
+            .get(target)
+            .map(|m| {
+                markdown::Formatted::parse(&m.content)
+                    .spans
+                    .iter()
+                    .filter_map(|(_, st)| st.spoiler)
+                    .collect::<std::collections::HashSet<_>>()
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut menu = el()
+            .key("message-menu")
+            .w_full()
+            .h(48.0)
+            .child(text(format!("message {} actions (stub)", target.0)));
+        for region in concealed {
+            menu = menu.child(
+                el()
+                    .key(format!("menu-reveal-{region}"))
+                    .w(120.0)
+                    .h(32.0)
+                    .on_press(move |a: &mut App| a.reveal_spoiler(target, region))
+                    .child(text(i18n::translate("rune-nav-reveal-spoiler"))),
+            );
+        }
+        body = body.child(menu);
+    }
+    if let Some(target) = s.reply_to {
         body = body.child(
             el()
-                .key("message-menu")
+                .key("reply-bar")
                 .w_full()
-                .h(48.0)
-                .child(text(format!("message {} actions (stub)", target.0))),
+                .h(32.0)
+                .child(text(format!("replying to {target}"))),
         );
     }
     body
@@ -450,7 +544,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                             .w_full()
                             .h_full()
                             .on_press(|a: &mut App| a.page = Page::Channels)
-                            .child(text("Servers")),
+                            .child(text(i18n::translate("rune-nav-servers"))),
                     )
                     .child(
                         el()
@@ -458,7 +552,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                             .w_full()
                             .h_full()
                             .on_press(|a: &mut App| a.page = Page::Chat)
-                            .child(text("Chat")),
+                            .child(text(i18n::translate("rune-nav-chat"))),
                     )
                     .child(
                         el()
@@ -466,7 +560,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                             .w_full()
                             .h_full()
                             .on_press(|a: &mut App| a.page = Page::Settings)
-                            .child(text("Settings")),
+                            .child(text(i18n::translate("rune-nav-settings"))),
                     ),
             );
     }
@@ -565,6 +659,28 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.0);
         assert!(has_key(&rt, "conversation"));
+    }
+
+    #[test]
+    fn hover_toolbar_overlaps_row_above() {
+        let mut rt = run_at(1120.0, 760.0);
+        // Hover the last demo row via pointer move over its rect.
+        let all = rt.elements();
+        let rows: Vec<_> = all
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("msg-")))
+            .cloned()
+            .collect();
+        assert!(!rows.is_empty(), "rows mounted");
+        let last = rows.last().expect("last row").clone();
+        let (cx, cy) = (last.rect[0] + last.rect[2] / 2.0, last.rect[1] + last.rect[3] / 2.0);
+        rt.pointer_move(cx, cy);
+        rt.frame(0.0);
+        for _ in 0..4 { rt.frame(1.0 / 120.0); }
+        let tb = rt.elements().iter().find(|e| e.key.as_deref() == Some("hover-toolbar")).cloned();
+        assert!(tb.is_some(), "toolbar mounted for hovered row");
+        let tb = tb.expect("toolbar");
+        assert!(tb.rect[1] < last.rect[1], "toolbar above row: tb={:?} row={:?}", tb.rect, last.rect);
     }
 
     #[test]

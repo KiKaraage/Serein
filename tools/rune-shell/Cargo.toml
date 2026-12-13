@@ -26,6 +26,7 @@ client-core = { path = "../../crates/client-core" }
 model = { path = "../../crates/model" }
 test-support = { path = "../../crates/test-support" }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
+fluent-templates = { version = "=0.15.1", default-features = false, features = ["macros", "walkdir"] }
 
 [workspace]
 

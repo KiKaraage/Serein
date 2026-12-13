@@ -5410,3 +5410,10 @@ timeline-folded-ignored-messages = { $count } 則已忽略的訊息
 timeline-folded-messages-show = 顯示訊息
 # Context: folded_messages
 timeline-folded-messages-hide = 隱藏訊息
+
+# Rune shell navigation (docs/rune-ui-rfc.md milestone 4).
+rune-nav-servers = 伺服器
+rune-nav-chat = 聊天
+rune-nav-settings = 設定
+rune-nav-message-placeholder = 訊息
+rune-nav-reveal-spoiler = 顯示劇透

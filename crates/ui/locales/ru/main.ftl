@@ -5443,3 +5443,10 @@ timeline-folded-messages-hide =
         [one] Скрыть сообщение
        *[other] Скрыть сообщения
     }
+
+# Rune shell navigation (docs/rune-ui-rfc.md milestone 4).
+rune-nav-servers = Серверы
+rune-nav-chat = Чат
+rune-nav-settings = Настройки
+rune-nav-message-placeholder = Сообщение
+rune-nav-reveal-spoiler = Показать спойлер

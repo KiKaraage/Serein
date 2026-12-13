@@ -5379,3 +5379,10 @@ timeline-folded-messages-hide =
         [one] Mesajı gizle
        *[other] Mesajları gizle
     }
+
+# Rune shell navigation (docs/rune-ui-rfc.md milestone 4).
+rune-nav-servers = Sunucular
+rune-nav-chat = Sohbet
+rune-nav-settings = Ayarlar
+rune-nav-message-placeholder = Mesaj
+rune-nav-reveal-spoiler = Spoiler'ı göster

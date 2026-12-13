@@ -1,20 +1,21 @@
-//! Milestone-2 shell skeleton for the Serein egui -> Rune port
-//! (docs/rune-ui-rfc.md, journal J5/J6).
+//! Milestone-2 shell for the Serein egui -> Rune port (docs/rune-ui-rfc.md,
+//! journal J5-J8).
 //!
-//! The gate shell (J4) grows into the real architecture here. Ideally this
-//! binary would own a shipped `client_core::State` and seed it from
-//! `test_support` demo states, but that seam is currently blocked: Cargo
-//! merges all workspaces in one graph, and the vendored crates'
-//! `workspace = true` inheritance then resolves against the shipped root
-//! manifest (proven failure + options recorded in journal J6). Until the
-//! workspace question is decided, [`App`] is a deliberately local port of
-//! the shipped shapes — bounded timeline (500 rows / 4 MiB, mirroring
-//! `session-cache`), guild/channel lists, a bounded composer — over
-//! synthetic offline fixture data only. No network imports exist in this
-//! crate, so it cannot talk to Discord. Swapping [`App::demo`] for a real
-//! `client_core::State` is the one-line change the workspace decision
-//! unlocks; send still goes through a `Command`-shaped queue bounded by
-//! item count, drained into a debug log here.
+//! The gate shell (J4) grows into the real architecture here: [`App`] owns
+//! the shipped `client_core::State` — the single UI-thread state owner —
+//! seeded through the same synthetic `test_support` demo states the egui
+//! app uses (offline fixture data only, fed through the normal
+//! Envelope/Event path). Timeline rows come from that state's bounded
+//! session-cache `Timeline`; channel switching goes through
+//! `State::select`; sending goes through `State::prepare_text_send` and
+//! the returned `Command` is recorded (execution stays with the future
+//! desktop shell — this binary never opens a connection).
+//!
+//! The seam works because the vendored Rune manifests no longer inherit
+//! from a workspace root (option b, journal J8): Cargo merges all
+//! workspaces in a graph, and inherited `workspace = true` deps would
+//! otherwise resolve against the shipped root manifest. The shipped
+//! workspace, its lockfile and its patch table are untouched by the port.
 //!
 //! Layout carries the settled responsive decisions from commit 1 (RFC §10):
 //! 500px narrow breakpoint (Discord-Mobile page navigation: rail+channels
@@ -33,7 +34,6 @@ use rune::{
     memo, row, text, text_input,
 };
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 /// Serein azure house accent (crates/ui/src/design.rs).
 fn azure() -> Color {
@@ -45,17 +45,6 @@ const NARROW_BREAKPOINT: f32 = 500.0;
 /// Above this width the member list is shown; between the breakpoint and
 /// here it hides first (stepped hiding, RFC section 10).
 const MEMBERS_BREAKPOINT: f32 = 768.0;
-/// Discord message content ceiling (client-core `MAX_CONTENT`); the editor
-/// mirrors it as a char budget so a paste cannot grow past what a send
-/// would accept. Premium accounts get 4000 once the shell learns the
-/// account limit; the budget seam is `El::max_len`.
-const MAX_CONTENT_CHARS: usize = 2000;
-/// Timeline bounds mirroring `session-cache` (500 rows / 4 MiB): the local
-/// port keeps the same ceilings the real state enforces.
-const MAX_TIMELINE_ROWS: usize = 500;
-const MAX_TIMELINE_BYTES: usize = 4 * 1024 * 1024;
-/// Pending-send queue bound (item count), mirroring client-core's cap.
-const MAX_PENDING: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
@@ -71,64 +60,18 @@ impl Default for Page {
     }
 }
 
-#[derive(Clone)]
-struct Message {
-    id: u64,
-    author: String,
-    body: String,
-    revision: u64,
-}
-
-impl Message {
-    fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.author.capacity() + self.body.capacity()
-    }
-}
-
-/// Bounded timeline port: BTreeMap keyed by message id (insertion order =
-/// id order, like the real cache), trimmed to row/byte budgets on insert.
-#[derive(Default)]
-struct Timeline {
-    messages: BTreeMap<u64, Message>,
-    bytes: usize,
-}
-
-impl Timeline {
-    fn insert(&mut self, message: Message) {
-        if let Some(old) = self.messages.insert(message.id, message.clone()) {
-            self.bytes = self.bytes.saturating_sub(old.bytes());
-        }
-        self.bytes += message.bytes();
-        while self.messages.len() > MAX_TIMELINE_ROWS || self.bytes > MAX_TIMELINE_BYTES {
-            let Some((_, evicted)) = self.messages.pop_first() else {
-                break;
-            };
-            self.bytes = self.bytes.saturating_sub(evicted.bytes());
-        }
-    }
-
-    fn row_count(&self) -> usize {
-        self.messages.len()
-    }
-}
-
 struct App {
-    guilds: Vec<(u64, String)>,
-    /// (channel id, guild id, name, position)
-    channels: Vec<(u64, u64, String, i32)>,
-    timeline: Timeline,
-    selected: Option<u64>,
-    members: Vec<String>,
+    /// Shipped single-owner state. Demo mode only in this milestone:
+    /// seeded from synthetic fixtures, never connected.
+    core: client_core::State,
     page: Page,
+    /// Composer draft editor; reset on channel switch, submitted through
+    /// `core.prepare_text_send`.
     draft: TextEdit,
-    /// Bounded pending-send queue (item count); drained commands are
-    /// recorded in `command_log` (debug surface until a desktop shell
-    /// executes them).
-    pending: Vec<String>,
+    /// Bounded log of drained `Command`s (debug surface until the desktop
+    /// shell executes them); newest last, capped by item count.
     command_log: Vec<String>,
-    menu_for: Option<u64>,
-    revision: u64,
-    status: &'static str,
+    menu_for: Option<model::Id>,
 }
 
 impl Default for App {
@@ -139,85 +82,63 @@ impl Default for App {
 
 impl App {
     fn demo() -> Self {
-        // Synthetic offline fixtures mirroring test_support::chat_demo_state
-        // shapes (ids, names, texts). Never evidence of live compatibility.
-        let guilds = vec![(10u64, "Synthetic workspace".to_owned())];
-        let channels = vec![
-            (20u64, 10u64, "getting-started".to_owned(), 0),
-            (21u64, 10u64, "long-form".to_owned(), 0),
-            (23u64, 10u64, "WELCOME".to_owned(), 0),
-        ];
-        let texts = [
-            "Can we keep the conversation simple?",
-            "Names and times, with room for the messages.",
-            "And keep my place when earlier history arrives.",
-            "Yes. History loads in small pages as you scroll up.",
-            "Only nearby messages are rendered. The cache has a fixed memory budget.",
-            "A new day, same conversation.",
-            "Hey @Robin — see #long-form. This looks much easier to read.",
-            "Two new messages arrived while you were away.",
-            "Welcome back. All of this is synthetic, offline data.",
-        ];
-        let mut timeline = Timeline::default();
-        for (i, body) in texts.iter().enumerate() {
-            let author = if (3..7).contains(&i) {
-                "Robin (synthetic)"
-            } else {
-                "You (synthetic)"
-            };
-            timeline.insert(Message {
-                id: 1_788_998_100_000u64.wrapping_sub(1_420_070_400_000)
-                    .wrapping_add(i as u64 * 60_000)
-                    .wrapping_shl(22)
-                    | 1,
-                author: author.to_owned(),
-                body: (*body).to_owned(),
-                revision: 0,
-            });
+        Self::seeded(test_support::chat_demo_state())
+    }
+
+    fn seeded(mut core: client_core::State) -> Self {
+        // Open the demo guild's first text channel so the conversation has
+        // content on first frame (mirrors the egui demo's landing).
+        let first_text = core
+            .channels
+            .iter()
+            .filter(|c| c.guild.is_some() && c.supports_text())
+            .min_by_key(|c| c.position)
+            .map(|c| c.id);
+        if let Some(channel) = first_text {
+            let _ = core.select(channel);
         }
         App {
-            guilds,
-            channels,
-            timeline,
-            selected: Some(20),
-            members: vec![
-                "You (synthetic)".to_owned(),
-                "Robin (synthetic)".to_owned(),
-            ],
+            core,
             page: Page::Chat,
             draft: TextEdit::new("").rich(),
-            pending: Vec::new(),
             command_log: Vec::new(),
             menu_for: None,
-            revision: 1,
-            status: "",
         }
     }
 
-    fn open_channel(&mut self, channel: u64) {
-        if !self.channels.iter().any(|c| c.0 == channel) {
-            return;
+    fn drain(&mut self, cmd: Option<client_core::Command>) {
+        // Command has no Debug impl (shipped shape); the log records the
+        // variant name only, never message content (log-bound rule).
+        if let Some(cmd) = cmd {
+            let label = match &cmd {
+                client_core::Command::Send { .. } => "Send",
+                client_core::Command::History { .. } => "History",
+                _ => "Other",
+            };
+            self.command_log.push(label.to_owned());
+            if self.command_log.len() > 32 {
+                self.command_log.remove(0);
+            }
         }
-        self.selected = Some(channel);
+    }
+
+    fn open_channel(&mut self, channel: model::Id) {
+        let cmd = self.core.select(channel);
+        self.drain(cmd);
         self.draft = TextEdit::new("").rich();
         self.menu_for = None;
         self.page = Page::Chat;
-        self.revision += 1;
+        self.core.revision += 1;
     }
 
     fn submit_draft(&mut self, _tx: &mut Tx) {
-        let content = self.draft.text.trim().to_owned();
-        if content.is_empty() || self.pending.len() >= MAX_PENDING {
+        let content = self.draft.text.clone();
+        if content.trim().is_empty() {
             return;
         }
-        self.pending.push(content);
-        self.command_log
-            .push(format!("Send(channel={:?})", self.selected));
-        if self.command_log.len() > 32 {
-            self.command_log.remove(0);
-        }
+        let cmd = self.core.prepare_text_send(&content);
+        self.drain(cmd);
         self.draft = TextEdit::new("").rich();
-        self.revision += 1;
     }
 
     fn apply_scene(&mut self, name: &str) {
@@ -225,7 +146,7 @@ impl App {
             "channels" => self.page = Page::Channels,
             "settings" => self.page = Page::Settings,
             "menu" => {
-                self.menu_for = self.timeline.messages.keys().next_back().copied();
+                self.menu_for = self.core.timeline.iter().next_back().map(|m| m.id);
             }
             _ => {}
         }
@@ -249,36 +170,40 @@ fn estimate_height(body: &str, chars_per_line: f32) -> f32 {
     (58.0 + 18.0 * lines).clamp(24.0, 1200.0)
 }
 
-fn message_row(message: &Message) -> El {
+fn message_row(message: &model::Message) -> El {
+    let body = message.display_text().into_owned();
     col()
-        .key(format!("msg-{}", message.id))
+        .key(format!("msg-{}", message.id.0))
         .w_full()
-        .child(text(message.author.clone()).key("author"))
-        .child(text(message.body.clone()).key("body"))
+        .child(text(message.author.name.clone()).key("author"))
+        .child(text(body).key("body"))
 }
 
 fn guild_rail(s: &App) -> El {
     let mut rail = col().key("rail").w(72.0).h_full().fill(azure());
-    for (id, name) in &s.guilds {
+    for guild in &s.core.guilds {
         rail = rail.child(
             el()
-                .key(format!("guild-{id}"))
+                .key(format!("guild-{}", guild.id.0))
                 .w(56.0)
                 .h(56.0)
-                .child(text(name.clone())),
+                .child(text(guild.name.clone())),
         );
     }
     rail
 }
 
 fn channel_list(s: &App) -> El {
-    let selected = s.selected;
+    let selected = s.core.selected;
     let mut list = col().key("sidebar").h_full();
-    for (id, _guild, name, _pos) in &s.channels {
-        let id = *id;
-        let label = format!("# {name}");
+    for channel in &s.core.channels {
+        if channel.guild.is_none() || !channel.supports_text() {
+            continue;
+        }
+        let id = channel.id;
+        let label = format!("# {}", channel.name);
         let row_el = el()
-            .key(format!("channel-{id}"))
+            .key(format!("channel-{}", id.0))
             .w_full()
             .h(36.0)
             .on_press(move |a: &mut App| a.open_channel(id))
@@ -297,8 +222,16 @@ fn channel_list(s: &App) -> El {
 
 fn member_list(s: &App) -> El {
     let mut list = col().key("members").w(240.0).h_full();
-    for name in s.members.iter().take(64) {
-        list = list.child(text(name.clone()));
+    if let Some(members) = &s.core.members {
+        for slot in members.slots.iter().flatten().take(64) {
+            if let model::MemberSlot::Person(member) = slot {
+                let name = member
+                    .nick
+                    .clone()
+                    .unwrap_or_else(|| member.user.name.clone());
+                list = list.child(text(name));
+            }
+        }
     }
     list
 }
@@ -306,8 +239,8 @@ fn member_list(s: &App) -> El {
 fn conversation(s: &App, cx: &mut Cx<App>) -> El {
     let (w, _) = cx.window_size();
     let chars_per_line = ((w - 380.0) / 8.0).max(8.0);
-    let revision = s.revision;
-    let count = s.timeline.row_count();
+    let revision = s.core.revision;
+    let count = s.core.timeline.row_count();
     let scroll = col()
         .key("scroll")
         .w_full()
@@ -319,19 +252,19 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                 .w_full()
                 .growth(GrowthSpec::default())
                 .virtual_rows(count, 72.0, |a: &App, i| {
-                    a.timeline
-                        .messages
-                        .values()
+                    a.core
+                        .timeline
+                        .iter()
                         .nth(i)
-                        .map_or_else(|| Cow::Borrowed(""), |m| Cow::Owned(format!("msg-{}", m.id)))
+                        .map_or_else(|| Cow::Borrowed(""), |m| Cow::Owned(format!("msg-{}", m.id.0)))
                 }, |a: &App, i| {
-                    let Some(message) = a.timeline.messages.values().nth(i) else {
+                    let Some(message) = a.core.timeline.iter().nth(i) else {
                         return el().w_full().h(24.0);
                     };
                     let id = message.id;
                     let rev = message.revision;
                     let shared = message.clone();
-                    memo(format!("msg-{id}"), (id, rev), move || {
+                    memo(format!("msg-{}", id.0), (id.0, rev), move || {
                         message_row(&shared).on_long_press({
                             let id = shared.id;
                             move |a: &mut App, _ev: PointerEvent, _tx: &mut Tx| a.menu_for = Some(id)
@@ -343,11 +276,11 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                 .virtual_row_estimates({
                     let cpl = chars_per_line;
                     move |a: &App, i: usize| {
-                        a.timeline
-                            .messages
-                            .values()
+                        a.core
+                            .timeline
+                            .iter()
                             .nth(i)
-                            .map(|m| estimate_height(&m.body, cpl))
+                            .map(|m| estimate_height(&m.content, cpl))
                     }
                 })
                 .virtual_row_estimates_version(revision),
@@ -358,7 +291,6 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
         .child(
             text_input(&s.draft, TextStyle::new(16.0, 400.0))
                 .key("composer-input")
-                .max_len(MAX_CONTENT_CHARS)
                 .on_edit(|a: &mut App| &mut a.draft)
                 .on_submit(|a: &mut App, tx: &mut Tx| a.submit_draft(tx)),
         );
@@ -369,7 +301,7 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                 .key("message-menu")
                 .w_full()
                 .h(48.0)
-                .child(text(format!("message {target} actions (stub)"))),
+                .child(text(format!("message {} actions (stub)", target.0))),
         );
     }
     body
@@ -409,7 +341,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .key("narrow-header")
                     .h(48.0)
                     .w_full()
-                    .child(text(s.status)),
+                    .child(text(s.core.status)),
             )
             .child(body)
             .child(
@@ -497,12 +429,12 @@ mod tests {
         let rt = run_at(1120.0, 760.0);
         assert!(has_key(&rt, "rail") && has_key(&rt, "sidebar") && has_key(&rt, "members"));
         assert!(has_key(&rt, "composer"), "composer present");
-        // The 9 seeded demo messages fit the viewport, so the visible
-        // window is the demo content itself.
+        // chat_demo_state seeds 9 messages in the first text channel; the
+        // seeded window fits the viewport, so rows are the demo content.
         let rows = visible_rows(&rt);
         assert!(rows >= 9, "all demo rows visible, got {rows}");
-        // virtual_rows keys rows by the key closure ("msg-<id>"); the tree
-        // path nests them under the virtual container (journal J7).
+        // virtual_rows keys rows by the key closure ("msg-<id>"); tree
+        // paths nest them under the virtual container (journal J7).
         assert!(
             rt.elements()
                 .iter()
@@ -541,32 +473,17 @@ mod tests {
     }
 
     #[test]
-    fn submit_queues_bounded_pending() {
+    fn submit_queues_through_client_core() {
         let mut app = App::demo();
         app.draft = TextEdit::new("hello from the rune shell").rich();
         let mut tx = Tx::default();
         app.submit_draft(&mut tx);
         assert!(app.draft.text.is_empty(), "draft cleared after submit");
-        assert_eq!(app.pending.len(), 1, "one pending optimistic message");
+        assert_eq!(app.core.pending.len(), 1, "one pending optimistic message");
         assert!(
             app.command_log.iter().any(|c| c.contains("Send")),
-            "send command recorded: {:?}",
+            "send command queued: {:?}",
             app.command_log
         );
-    }
-
-    #[test]
-    fn timeline_respects_row_budget() {
-        let mut tl = Timeline::default();
-        for i in 0..(MAX_TIMELINE_ROWS as u64 + 50) {
-            tl.insert(Message {
-                id: i,
-                author: "a".into(),
-                body: "x".into(),
-                revision: 0,
-            });
-        }
-        assert_eq!(tl.row_count(), MAX_TIMELINE_ROWS);
-        assert!(tl.bytes <= MAX_TIMELINE_BYTES);
     }
 }

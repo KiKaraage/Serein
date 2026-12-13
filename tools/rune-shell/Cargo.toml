@@ -14,11 +14,31 @@ publish = false
 # manifest) until the Q1 gate passes.
 [dependencies]
 rune = { path = "../../vendor/rune/crates/rune", default-features = false, features = ["accessibility", "dbus", "hunspell", "media", "png", "x11"] }
+# Real state seam (option b, RFC journal J8): the vendored manifests no
+# longer inherit from a workspace root, so this standalone workspace can
+# depend on the shipped crates in one graph. client-core is the single
+# UI-thread state owner; test-support seeds synthetic demo states through
+# the same Envelope/Event path the egui app uses (offline only). Note:
+# feature unification pulls client-core's `transport` (wreq/BoringSSL)
+# via test-support, exactly as the shipped desktop `demo` feature does;
+# the shell itself never opens a connection.
+client-core = { path = "../../crates/client-core" }
+model = { path = "../../crates/model" }
+test-support = { path = "../../crates/test-support" }
 
 [workspace]
 
-# Rune's forks must be patched in the consuming workspace root (RFC §3).
+# The shipped workspace's root patches pin the exact wreq/btls revisions
+# client-core's transport was built against (Cargo.toml in repo root);
+# without them crates.io wreq breaks wreq-util's Chrome profiles. Mirrored
+# here because this standalone workspace resolves its own graph.
 [patch.crates-io]
+wreq = { git = "https://github.com/0x676e67/wreq", rev = "cd76bcdf1307153de289d34e072528bdf0510a3b" }
+btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+btls-sys = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+
+# Rune's forks must be patched in the consuming workspace root (RFC §3).
 wgpu-hal = { path = "../../vendor/rune/vendor/wgpu-hal" }
 naga = { path = "../../vendor/rune/vendor/naga" }
 winit = { path = "../../vendor/rune/vendor/winit" }

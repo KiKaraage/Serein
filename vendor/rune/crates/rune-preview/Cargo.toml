@@ -1,16 +1,15 @@
 [package]
 name = "rune-preview"
 version = "0.0.1"
-edition.workspace = true
-license.workspace = true
+edition = "2024"
+license = "MIT"
 description = "Fixture-backed, static-first story preview bundle manifest, sanitizer, renderer, diff engine, and content-addressed disk format for Rune."
 
 [dependencies]
-blake3 = { workspace = true }
-serde_json = { workspace = true }
+blake3 = { version = "1" }
+serde_json = { version = "1" }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { version = "0.2.190" }
 
 [lints]
-workspace = true

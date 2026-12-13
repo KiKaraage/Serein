@@ -1,33 +1,33 @@
 [package]
 name = "rune-kit-core"
 version = "0.0.1"
-edition.workspace = true
-license.workspace = true
+edition = "2024"
+license = "MIT"
 description = "Core implementation of generic, themable components for Rune (`Kit`), with optional `studio` components."
 
 [dependencies]
-procwatch = { workspace = true }
-rune = { workspace = true }
-rune-headless = { workspace = true }
+procwatch = { path = "../procwatch" }
+rune = { path = "../rune" }
+rune-headless = { path = "../rune-headless" }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
-rune-highlights = { workspace = true, optional = true }
-rune-mermaid = { workspace = true, optional = true }
-rune-motion = { workspace = true }
+rune-highlights = { path = "../rune-highlights", optional = true }
+rune-mermaid = { path = "../rune-mermaid", optional = true }
+rune-motion = { path = "../rune-motion" }
 # Search's accent folding (`search`): NFD, the data Parley already links.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-unicode-segmentation = { workspace = true }
+unicode-segmentation = { version = "1.13" }
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
-miniz_oxide = { workspace = true, optional = true }
-skrifa = { workspace = true, optional = true }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"], optional = true }
+skrifa = { version = "0.44", optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-tiny-skia = { workspace = true, optional = true }
-wasmi = { workspace = true, optional = true }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"], optional = true }
+wasmi = { version = "1.1", default-features = false, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-js-sys = { workspace = true, optional = true }
-wasm-bindgen = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true, features = [
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+web-sys = { version = "0.3", optional = true, features = [
     "AbortController",
     "AbortSignal",
     "Blob",
@@ -112,8 +112,7 @@ serde = ["rune-headless/serde"]
 frame-profile = ["rune/frame-profile"]
 
 [dev-dependencies]
-rune = { workspace = true, default-features = true }
-serde_json = { workspace = true }
+rune = { path = "../rune", default-features = true }
+serde_json = { version = "1" }
 
 [lints]
-workspace = true

@@ -1,8 +1,8 @@
 [package]
 name = "rune"
 version = "0.0.1"
-edition.workspace = true
-license.workspace = true
+edition = "2024"
+license = "MIT"
 description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element trees, Taffy layout, analytic springs, and headless tooling."
 autotests = false
 
@@ -202,71 +202,71 @@ text-compare = []
 [dependencies]
 # The accessibility tree's types; the platform adapters below come with `accessibility`.
 accesskit = "0.25.2"
-procwatch = { workspace = true }
+procwatch = { path = "../procwatch" }
 subsecond = { version = "=0.7.10", optional = true }
 dioxus-devtools = { version = "=0.7.10", optional = true }
-rune-core = { workspace = true }
-rune-edit = { workspace = true }
-rune-gpu = { workspace = true }
-rune-image = { workspace = true }
-rune-media = { workspace = true, optional = true }
-rune-motion = { workspace = true }
-rune-paint = { workspace = true }
-rune-present = { workspace = true }
-rune-preview = { workspace = true }
-rune-render = { workspace = true }
-rune-spell = { workspace = true, default-features = false }
-rune-staging = { workspace = true }
-rune-taffy = { workspace = true }
-rune-text = { workspace = true }
-rune-transfer = { workspace = true }
+rune-core = { path = "../rune-core" }
+rune-edit = { path = "../rune-edit" }
+rune-gpu = { path = "../rune-gpu" }
+rune-image = { path = "../rune-image" }
+rune-media = { path = "../rune-media", optional = true }
+rune-motion = { path = "../rune-motion" }
+rune-paint = { path = "../rune-paint" }
+rune-present = { path = "../rune-present" }
+rune-preview = { path = "../rune-preview" }
+rune-render = { path = "../rune-render" }
+rune-spell = { path = "../rune-spell", default-features = false }
+rune-staging = { path = "../rune-staging" }
+rune-taffy = { path = "../rune-taffy" }
+rune-text = { path = "../rune-text" }
+rune-transfer = { path = "../rune-transfer" }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 # Wayland client-side decorations are gated behind the default `wayland-csd-frame` and
 # `wayland-csd-title` features so custom-chrome Linux builds with `default-features = false`
 # omit `sctk-adwaita`.
-winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
-taffy = { workspace = true, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
-parley = { workspace = true, features = ["std"] }
-bytemuck = { workspace = true }
-serde_json = { workspace = true }
-blake3 = { workspace = true }
-rustc-hash = { workspace = true }
-zeroize = { workspace = true }
-unicode-segmentation = { workspace = true }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen"] }
+taffy = { version = "0.15", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+parley = { version = "0.12", default-features = false, features = ["std"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+serde_json = { version = "1" }
+blake3 = { version = "1" }
+rustc-hash = { version = "2" }
+zeroize = { version = "1.8" }
+unicode-segmentation = { version = "1.13" }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 # The thread CPU clock for frame profiles and debug builds' stall warnings.
-libc = { workspace = true }
+libc = { version = "0.2.190" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-image = { workspace = true, features = ["png"] }
-png = { workspace = true }
-pollster = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
+png = { version = "0.18" }
+pollster = { version = "1" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-image = { workspace = true, features = ["png"], optional = true }
-png = { workspace = true, optional = true }
-wasm-bindgen = { workspace = true }
-wasm-bindgen-futures = { workspace = true }
-js-sys = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+png = { version = "0.18", optional = true }
+wasm-bindgen = { version = "0.2" }
+wasm-bindgen-futures = { version = "0.4" }
+js-sys = { version = "0.3" }
 console_error_panic_hook = "0.1"
-wgpu = { workspace = true, features = ["webgpu"] }
-web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["webgpu"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
 
 # Metal on macOS and iOS: present timing and system materials on macOS.
 [target.'cfg(target_vendor = "apple")'.dependencies]
-block2 = { workspace = true }
-objc2 = { workspace = true }
-objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFData", "CFCGTypes", "CFDictionary", "CFNumber", "CFPreferences", "CFString", "objc2"] }
-objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDate", "NSLocale", "NSNotification", "NSString"] }
-objc2-metal = { workspace = true, features = ["std", "MTLDrawable", "block2", "objc2-core-foundation"] }
+block2 = { version = "0.6" }
+objc2 = { version = "0.6" }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFData", "CFCGTypes", "CFDictionary", "CFNumber", "CFPreferences", "CFString", "objc2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSLocale", "NSNotification", "NSString"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDrawable", "block2", "objc2-core-foundation"] }
 # wgpu's Metal backend on Apple targets alone: off Apple, wgpu compiles neither `wgpu-hal/metal`
 # nor `naga/msl-out`.
-wgpu = { workspace = true, features = ["metal"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["metal"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSItemProvider", "NSJSONSerialization", "NSNotification", "NSNull", "NSObject", "NSOperation", "NSProgress", "NSRange", "NSSet", "NSString", "NSURL", "NSUserActivity", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSItemProvider", "NSJSONSerialization", "NSNotification", "NSNull", "NSObject", "NSOperation", "NSProgress", "NSRange", "NSSet", "NSString", "NSURL", "NSUserActivity", "NSValue"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility
@@ -286,11 +286,11 @@ accesskit_macos = { package = "rune-accesskit-macos", path = "../../vendor/acces
 rfd = { version = "0.17", optional = true, default-features = false }
 # Names for the interaction watchdog's stack samples (`tooling::interaction::stack`).
 rustc-demangle = "0.1"
-objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSAttributedString", "NSCoder", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSKeyedArchiver", "NSNotification", "NSOperation", "block2", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
-objc2-app-kit = { workspace = true, features = ["std", "bitflags", "objc2-core-foundation", "block2", "NSAccessibility", "NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAnimationContext", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSCursor", "NSDockTile", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSImageView", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPopUpButton", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScroller", "NSSharingService", "NSStackView", "NSText", "NSTextField", "NSTextStorage", "NSTextView", "NSUserInterfaceLayout", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWindowRestoration", "NSWorkspace", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
-objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVDisplayLink", "CVHostTime", "CVReturn", "objc2-core-graphics"] }
-objc2-core-graphics = { workspace = true, features = ["std", "CGColor", "CGColorSpace", "CGDataProvider", "CGImage", "objc2"] }
-objc2-metal = { workspace = true, features = ["MTLDevice"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSCoder", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSKeyedArchiver", "NSNotification", "NSOperation", "block2", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "bitflags", "objc2-core-foundation", "block2", "NSAccessibility", "NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAnimationContext", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSCursor", "NSDockTile", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSImageView", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPopUpButton", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScroller", "NSSharingService", "NSStackView", "NSText", "NSTextField", "NSTextStorage", "NSTextView", "NSUserInterfaceLayout", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWindowRestoration", "NSWorkspace", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVDisplayLink", "CVHostTime", "CVReturn", "objc2-core-graphics"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColor", "CGColorSpace", "CGDataProvider", "CGImage", "objc2"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["MTLDevice"] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 libloading = "0.8"
@@ -307,13 +307,13 @@ xkbcommon-dl = "0.4.2"
 # DirectComposition handover (`platform::win32::dcomp_handover`), OLE drag and drop
 # (`drag_out::windows`, `platform::win32::drop_target`), jump lists and the taskbar button's
 # progress and badge (`platform::win32::{jump_list,taskbar}`).
-windows = { workspace = true, features = ["Foundation", "UI_ViewManagement", "Win32_Foundation", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectManipulation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Foundation", "UI_ViewManagement", "Win32_Foundation", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectManipulation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 # `#[windows::core::implement]` (the OLE drop target, `platform::win32::drop_target`) names this crate.
-windows-core = { workspace = true }
+windows-core = { version = "0.62" }
 # D3D12 alone: a machine without a hardware D3D12 adapter draws on WARP, D3D12's own software
 # adapter. Vulkan was only that fallback here, and it compiled in `ash`, `libloading` and the
 # Vulkan backend.
-wgpu = { workspace = true, features = ["dx12"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["dx12"] }
 # accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks
 # reach UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and
 # NVDA's heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its
@@ -330,7 +330,7 @@ wgpu = { workspace = true, features = ["dx12"] }
 accesskit_windows = { package = "rune-accesskit-windows", path = "../../vendor/accesskit_windows", optional = true }
 # `AppHandle::register_url_scheme` writes the per-user `Software\Classes\<scheme>` entry.
 windows-registry = "0.6"
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # TalkBack / Android AccessibilityNodeProvider adapter over JNI.
@@ -339,9 +339,9 @@ accesskit_android = { version = "0.9.1", optional = true }
 jni-sys = "0.3"
 ndk-sys = "0.6"
 # Android emulators and older drivers may expose GLES without Vulkan.
-wgpu = { workspace = true, features = ["gles"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["gles"] }
 # `winit` pulls `android-activity` on Android, which requires choosing an activity backend.
-winit = { workspace = true, features = ["android-native-activity"] }
+winit = { version = "0.30.13", default-features = false, features = ["android-native-activity"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # AT-SPI over D-Bus on its own async-io thread and session-bus connection, started when the
@@ -359,31 +359,31 @@ async-channel = { version = "2", optional = true }
 async-executor = { version = "1", optional = true }
 async-io = { version = "2", optional = true }
 futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
-libc = { workspace = true }
-serde = { workspace = true, optional = true }
+libc = { version = "0.2.190" }
+serde = { version = "1", optional = true }
 # Older Linux GPUs and VMs without hardware Vulkan fall back to OpenGL/GLES.
-wgpu = { workspace = true, features = ["gles"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["gles"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
 
 # wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["vulkan"] }
 
 [dev-dependencies]
 # Binary16 assertions in unit tests (production f16 helpers live in `rune-paint`).
-half = { workspace = true }
+half = { version = "2" }
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).
 log = "0.4"
 # WGSL validation in mask/motion-blur/transform unit tests.
 naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
-rune-render = { workspace = true, features = ["test-hooks"] }
+rune-render = { path = "../rune-render", features = ["test-hooks"] }
 # Experimental skrifa/zeno oracle in `examples/text_quality.rs`.
-skrifa = { workspace = true }
-zeno = { workspace = true }
+skrifa = { version = "0.44" }
+zeno = { version = "0.3.3" }
 
 # A UI Automation client for `tests/gui_harness/accessibility_windows.rs`.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility"] }
 
 [[example]]
 name = "coretext_compare"
@@ -459,4 +459,3 @@ name = "gui_harness"
 harness = false
 
 [lints]
-workspace = true

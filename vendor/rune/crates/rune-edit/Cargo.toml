@@ -1,23 +1,22 @@
 [package]
 name = "rune-edit"
 version = "0.0.1"
-edition.workspace = true
-license.workspace = true
+edition = "2024"
+license = "MIT"
 description = "Single and rich text-field editing, undo history, IME composition, HTML import/export, and key events for Rune."
 
 [dependencies]
-parley = { workspace = true, features = ["std"] }
-rune-core = { workspace = true }
-rune-text = { workspace = true }
-serde_json = { workspace = true }
-unicode-segmentation = { workspace = true }
-zeroize = { workspace = true }
+parley = { version = "0.12", default-features = false, features = ["std"] }
+rune-core = { path = "../rune-core" }
+rune-text = { path = "../rune-text" }
+serde_json = { version = "1" }
+unicode-segmentation = { version = "1.13" }
+zeroize = { version = "1.8" }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-js-sys = { workspace = true }
+js-sys = { version = "0.3" }
 
 [dev-dependencies]
-rune-text = { workspace = true, features = ["embedded-fonts"] }
+rune-text = { path = "../rune-text", features = ["embedded-fonts"] }
 
 [lints]
-workspace = true

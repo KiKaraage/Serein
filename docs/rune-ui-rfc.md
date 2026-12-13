@@ -869,3 +869,39 @@ surfaces land and a bigger host is available.
 markdown rendering on Rune spans (milestone 3, the §6 cost centre);
 Fluent wiring (keys exist in `crates/ui/locales`; shell strings move to
 Fluent keys with milestone 3); windowed/long-press gesture pass.
+
+### J8 — 2026-12-13: option (b) de-workspacing done; real client-core seam live
+
+Owner chose option (b) from J6. All 22 vendored crate manifests were
+rewritten to remove workspace inheritance (367 `workspace = true`
+occurrences → 0): edition/license literals, every dependency inlined from
+the vendored root's `[workspace.dependencies]` merged with crate-local
+extras (internal crates → relative `../<crate>` paths), `[lints]` blocks
+dropped. Two multi-line `web-sys` tables (`rune-kit-core`, `rune-text`)
+were fixed manually (same semantics). Zero library code changed;
+`vendor/rune/SEREIN-PATCH.md` documents the rewrite and the bump
+procedure. A second, unrelated pin surfaced during wiring: the shell's
+graph needs the shipped workspace's `wreq`/`btls` git-rev patches
+(crates.io wreq lacks fields `wreq-util` sets — proven compile failure);
+they are mirrored in `tools/rune-shell/Cargo.toml` with a comment.
+Feature unification pulls `client-core/transport` (wreq/BoringSSL) via
+`test-support`, exactly as the shipped desktop `demo` feature does; the
+shell itself opens no connection.
+
+**The seam is now real.** `tools/rune-shell` depends on `rune` +
+`client-core` + `model` + `test-support` in one graph (548 packages
+resolve). `App` owns a shipped `client_core::State` seeded from
+`test_support::chat_demo_state()`; the J7 local port types are deleted.
+Channel switching uses `State::select`, timeline rows come from the
+bounded session-cache `Timeline`, submit uses `prepare_text_send`
+(command logged by variant name only — `Command` has no `Debug` impl by
+shipped design; a note for the desktop shell). Verified: 4/4 `Runtime`
+tests (wide render incl. all 9 demo rows keyed `msg-<id>`, stepped hiding,
+narrow navigation, submit queues through client-core), `--tree` (52
+elements, rail/sidebar/members/conversation/composer present), `--snap`
+(675 instances, 52 layout nodes; first frame 54.7 ms CPU after 1.6 s cold
+GPU init — starved-host baseline per J5). Spikes still resolve; shipped
+`cargo check -p ui` still passes; shipped `Cargo.toml`/`Cargo.lock`
+untouched (md5-verified) — the de-workspacing cost the shipped build
+nothing, as designed. The J5 `[patch]` version alignment (30.0.1 forks
+vs shipped registry 30.0.2) remains deferred to UI-merge time.

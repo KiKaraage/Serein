@@ -1,8 +1,8 @@
 [package]
 name = "rune-spell"
 version = "0.0.1"
-edition.workspace = true
-license.workspace = true
+edition = "2024"
+license = "MIT"
 description = "Platform spell checking for Rune: Windows ISpellChecker, macOS NSSpellChecker, Linux Hunspell via spellbook, and lazy browser spell.wasm."
 
 [features]
@@ -20,34 +20,33 @@ hunspell = [
 ]
 
 [dependencies]
-rune-core = { workspace = true }
-rustc-hash = { workspace = true }
+rune-core = { path = "../rune-core" }
+rustc-hash = { version = "2" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-block2 = { workspace = true }
-objc2 = { workspace = true }
-objc2-app-kit = { workspace = true, features = ["std", "block2", "NSSpellChecker"] }
-objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSObject", "NSOrthography", "NSRange", "NSString", "NSTextCheckingResult", "NSUserDefaults", "NSValue"] }
+block2 = { version = "0.6" }
+objc2 = { version = "0.6" }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSSpellChecker"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSObject", "NSOrthography", "NSRange", "NSString", "NSTextCheckingResult", "NSUserDefaults", "NSValue"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Com"] }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Com"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 spellbook = { version = "0.4", optional = true }
 
 [target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-unicode-segmentation = { workspace = true, optional = true }
+unicode-segmentation = { version = "1.13", optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-js-sys = { workspace = true, optional = true }
-wasm-bindgen = { workspace = true, optional = true }
-wasm-bindgen-futures = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true, features = ["AbortController", "AbortSignal", "console", "Headers", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "Response", "Window"] }
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+web-sys = { version = "0.3", optional = true, features = ["AbortController", "AbortSignal", "console", "Headers", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "Response", "Window"] }
 
 [dev-dependencies]
 spellbook = "0.4"
-unicode-segmentation = { workspace = true }
+unicode-segmentation = { version = "1.13" }
 
 [lints]
-workspace = true

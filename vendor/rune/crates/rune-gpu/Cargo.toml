@@ -1,8 +1,8 @@
 [package]
 name = "rune-gpu"
 version = "0.0.1"
-edition.workspace = true
-license.workspace = true
+edition = "2024"
+license = "MIT"
 description = "GPU adapter selection, backend dispatch, and native Apple Metal backend for Rune."
 
 [features]
@@ -29,56 +29,55 @@ metal-backend = [
 test-gpu-counters = ["wgpu/counters"]
 
 [dependencies]
-bytemuck = { workspace = true }
-rune-core = { workspace = true }
+bytemuck = { version = "1.25", features = ["derive"] }
+rune-core = { path = "../rune-core" }
 # `health::poll` lives there, below every crate that waits on the GPU.
-rune-staging = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+rune-staging = { path = "../rune-staging" }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = { workspace = true }
+pollster = { version = "1" }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-wgpu = { workspace = true, features = ["webgpu"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["webgpu"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-blake3 = { workspace = true, optional = true }
-libc = { workspace = true, optional = true }
-objc2 = { workspace = true }
-objc2-core-foundation = { workspace = true, optional = true, features = ["std", "CFCGTypes", "CFString", "objc2"] }
-objc2-core-graphics = { workspace = true, optional = true, features = ["std", "CGColorSpace"] }
-objc2-foundation = { workspace = true, optional = true, features = ["std", "NSArray", "NSData", "NSError", "NSObject", "NSProcessInfo", "NSRange", "NSString", "NSURL"] }
-objc2-metal = { workspace = true, optional = true, features = ["std", "MTLAccelerationStructure", "MTLAccelerationStructureCommandEncoder", "MTLAccelerationStructureTypes", "MTLAllocation", "MTLArgument", "MTLBinaryArchive", "MTLBlitCommandEncoder", "MTLBlitPass", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLCounters", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLEvent", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResidencySet", "MTLResource", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor"] }
+blake3 = { version = "1", optional = true }
+libc = { version = "0.2.190", optional = true }
+objc2 = { version = "0.6" }
+objc2-core-foundation = { version = "0.3", default-features = false, optional = true, features = ["std", "CFCGTypes", "CFString", "objc2"] }
+objc2-core-graphics = { version = "0.3", default-features = false, optional = true, features = ["std", "CGColorSpace"] }
+objc2-foundation = { version = "0.3", default-features = false, optional = true, features = ["std", "NSArray", "NSData", "NSError", "NSObject", "NSProcessInfo", "NSRange", "NSString", "NSURL"] }
+objc2-metal = { version = "0.3", default-features = false, optional = true, features = ["std", "MTLAccelerationStructure", "MTLAccelerationStructureCommandEncoder", "MTLAccelerationStructureTypes", "MTLAllocation", "MTLArgument", "MTLBinaryArchive", "MTLBlitCommandEncoder", "MTLBlitPass", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLCounters", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLEvent", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResidencySet", "MTLResource", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor"] }
 objc2-quartz-core = { version = "0.3.2", optional = true, default-features = false, features = ["std", "bitflags", "CAEDRMetadata", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
 parking_lot = { version = "0.12", optional = true }
 raw-window-metal = { version = "1.1", optional = true }
-wgpu-naga-bridge = { workspace = true, optional = true }
+wgpu-naga-bridge = { version = "~30.0.1", optional = true }
 # wgpu's Metal backend and `custom` backend (`metal-backend` plugs into it), on Apple targets alone:
 # off Apple, wgpu compiles neither `wgpu-hal/metal` nor `naga/msl-out`, and dispatches with no branch.
-wgpu = { workspace = true, features = ["metal", "custom"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["metal", "custom"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-wgpu = { workspace = true, features = ["dx12"] }
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_LibraryLoader"] }
-windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["dx12"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 # Older Linux GPUs and VMs without hardware Vulkan fall back to OpenGL/GLES before CPU rendering.
-wgpu = { workspace = true, features = ["gles"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["gles"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Android emulators and older drivers may expose GLES without Vulkan.
-wgpu = { workspace = true, features = ["gles"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["gles"] }
 
 # wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["vulkan"] }
 
 # `CFString`'s `Display`, which a surface test reads a color space's name with.
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
-objc2-core-foundation = { workspace = true, features = ["std", "CFString"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
 
 [lints]
-workspace = true

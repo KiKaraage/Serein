@@ -33,13 +33,34 @@ upstream git checkout at the pinned revision:
   (1.99.1) is not vendored; Serein builds with its pinned 1.100.1 toolchain
   (upstream `be0b669b8` was verified to compile clean under 1.100.1 before
   vendoring).
-- Serein edits inside this tree are limited to the root manifest above and
-  one removal in `crates/rune-kit-core/Cargo.toml`: its `[dev-dependencies]`
-  entry on `rune-theme-opencode` (upstream's `themes/opencode` crate, not
-  vendored) was dropped so dev-dependencies keep resolving; no library code
-  changed. Any further local patch to vendored `rune-edit`/`rune-text` (or
-  elsewhere) must be minimal, named here, and recorded in the RFC journal
-  with the proven failing case (RFC §1 decision 22).
+- Serein edits inside this tree are limited to the root manifest above, one
+  removal in `crates/rune-kit-core/Cargo.toml` (its `[dev-dependencies]`
+  entry on `rune-theme-opencode`, upstream's `themes/opencode` crate, not
+  vendored), and the de-workspacing rewrite below (journal J8); no library
+  code changed. Any further local patch to vendored `rune-edit`/`rune-text`
+  (or elsewhere) must be minimal, named here, and recorded in the RFC
+  journal with the proven failing case (RFC §1 decision 22).
+
+### De-workspacing (journal J8, owner-approved option b)
+
+All 22 vendored crate manifests were rewritten to remove workspace
+inheritance: `edition.workspace`/`license.workspace` became literals
+(`"2024"`/`"MIT"`; `rune-highlights` kept its own `"MIT AND Apache-2.0"`),
+every `dep = { workspace = true, ... }` became the explicit spec from the
+vendored root's `[workspace.dependencies]` merged with the crate's local
+extras (internal crates rewritten to relative `../<crate>` paths), and
+`[lints] workspace = true` blocks were dropped. No other manifest content
+changed. Reason: Cargo merges all workspaces in one dependency graph, so
+the shipped crates could not be depended on alongside vendored crates
+whose `workspace = true` resolved against the shipped root (journal J6,
+proven failing case). The vendored root `Cargo.toml` is retained for
+standalone builds of this tree and as the patch/workspace table for
+consumers that build vendored crates directly; its
+`[workspace.dependencies]` no longer feeds the crates. To bump the
+revision, re-copy upstream manifests and re-run the de-workspace rewrite
+(all `workspace = true` hits must be back to zero afterwards; two
+multi-line `web-sys` tables in `rune-kit-core`/`rune-text` need the manual
+fix applied in J8).
 
 To bump the vendored revision: re-copy the closure crates and `vendor/`
 trees from the new upstream checkout, refresh the root manifest's external

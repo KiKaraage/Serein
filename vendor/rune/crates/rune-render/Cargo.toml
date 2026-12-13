@@ -1,8 +1,8 @@
 [package]
 name = "rune-render"
 version = "0.0.1"
-edition.workspace = true
-license.workspace = true
+edition = "2024"
+license = "MIT"
 description = "Window-free instanced wgpu renderer, offscreen layer compositor, partial-damage tracker, shader/pipeline caches, and GPU residency accounting for Rune."
 
 [features]
@@ -27,51 +27,50 @@ test-hooks = ["rune-image/test-hooks"]
 webgl = ["wgpu/webgl"]
 
 [dependencies]
-blake3 = { workspace = true }
-bytemuck = { workspace = true }
-procwatch = { workspace = true }
-rune-core = { workspace = true }
-rune-gpu = { workspace = true }
-rune-image = { workspace = true }
-rune-media = { workspace = true, optional = true }
-rune-motion = { workspace = true }
-rune-paint = { workspace = true }
-rune-present = { workspace = true }
-rune-staging = { workspace = true }
-rune-text = { workspace = true }
-rustc-hash = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+blake3 = { version = "1" }
+bytemuck = { version = "1.25", features = ["derive"] }
+procwatch = { path = "../procwatch" }
+rune-core = { path = "../rune-core" }
+rune-gpu = { path = "../rune-gpu" }
+rune-image = { path = "../rune-image" }
+rune-media = { path = "../rune-media", optional = true }
+rune-motion = { path = "../rune-motion" }
+rune-paint = { path = "../rune-paint" }
+rune-present = { path = "../rune-present" }
+rune-staging = { path = "../rune-staging" }
+rune-text = { path = "../rune-text" }
+rustc-hash = { version = "2" }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = { workspace = true }
+pollster = { version = "1" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-web-sys = { workspace = true, features = ["console"] }
-wgpu = { workspace = true, features = ["webgpu"] }
+web-sys = { version = "0.3", features = ["console"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["webgpu"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-objc2 = { workspace = true }
-wgpu = { workspace = true, features = ["metal"] }
+objc2 = { version = "0.6" }
+wgpu = { version = "~30.0.1", default-features = false, features = ["metal"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { version = "0.2.190" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-wgpu = { workspace = true, features = ["dx12"] }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["dx12"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
-wgpu = { workspace = true, features = ["gles"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["gles"] }
 
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["vulkan"] }
 
 [build-dependencies]
-blake3 = { workspace = true }
+blake3 = { version = "1" }
 
 [dev-dependencies]
 # WebGL2 GLSL ES 3.00 shader translation check (`webgl_shader_tests.rs`).
 naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
 
 [lints]
-workspace = true

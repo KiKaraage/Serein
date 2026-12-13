@@ -47,14 +47,47 @@ fn bundle_for(tag: &str, source: &str) -> FluentBundle<FluentResource> {
     bundle
 }
 
-fn active_tag() -> &'static str {
-    // Settings-page selection lives in `App`; the loader defaults to en-US
-    // until the settings surface wires the preference through (milestone 4).
-    "en-US"
+static ACTIVE_TAG: LazyLock<std::sync::Mutex<String>> =
+    LazyLock::new(|| std::sync::Mutex::new("en-US".to_owned()));
+
+fn active_tag() -> String {
+    ACTIVE_TAG.lock().expect("language lock").clone()
 }
 
-static BUNDLE: LazyLock<FluentBundle<FluentResource>> =
-    LazyLock::new(|| bundle_for(active_tag(), CATALOGS[0].1));
+/// Set the active language (settings page selection). The active bundle
+/// rebuilds lazily on the next lookup. Returns the tag in effect.
+pub fn set_language(tag: &str) -> String {
+    let tag = from_tag(tag);
+    let mut guard = ACTIVE_TAG.lock().expect("language lock");
+    *guard = tag.to_owned();
+    tag.to_owned()
+}
+
+static BUNDLE: LazyLock<std::sync::Mutex<(String, FluentBundle<FluentResource>)>> =
+    LazyLock::new(|| {
+        std::sync::Mutex::new((
+            active_tag(),
+            bundle_for(&active_tag(), source_for(&active_tag())),
+        ))
+    });
+
+fn source_for(tag: &str) -> &'static str {
+    CATALOGS
+        .iter()
+        .find(|(t, _)| *t == tag)
+        .map(|(_, s)| *s)
+        .unwrap_or(CATALOGS[0].1)
+}
+
+/// Active bundle, rebuilt when the language selection changed.
+fn active_bundle() -> std::sync::MutexGuard<'static, (String, FluentBundle<FluentResource>)> {
+    let mut guard = BUNDLE.lock().expect("i18n bundle lock");
+    let tag = active_tag();
+    if guard.0 != tag {
+        *guard = (tag.clone(), bundle_for(&tag, source_for(&tag)));
+    }
+    guard
+}
 
 /// Negotiate a BCP-47-ish tag to a bundled catalog tag (en-US fallback),
 /// mirroring the shipped `language_from_tag` posture.
@@ -86,7 +119,8 @@ pub fn translate(key: &str) -> String {
 }
 
 pub fn translate_args(key: &str, values: &[(&str, &str)]) -> String {
-    let bundle = &*BUNDLE;
+    let guard = active_bundle();
+    let bundle = &guard.1;
     let mut args = FluentArgs::new();
     for &(name, value) in values {
         args.set(name, value);
@@ -104,6 +138,17 @@ pub fn translate_args(key: &str, values: &[(&str, &str)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_switching_rebuilds_bundle() {
+        // Default en-US.
+        assert_eq!(translate("page-general"), "General");
+        set_language("de");
+        assert_eq!(translate("page-general"), "Allgemein");
+        // Unknown tags fall back to en-US rather than panicking.
+        assert_eq!(set_language("xx-YY"), "en-US");
+        assert_eq!(translate("page-general"), "General");
+    }
 
     #[test]
     fn rune_nav_keys_resolve() {

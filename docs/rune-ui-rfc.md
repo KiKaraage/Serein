@@ -1108,3 +1108,18 @@ Flatpak still builds the egui app; wiring the shell in waits for the
 packaging decision (promote the shell into the shipped build vs a
 separate Rune manifest), which is a release-surface call, not a spike.
 Disk: probes cleaned, host back above 25 GB free.
+
+### J16 — 2026-12-13: settings language switching wired
+
+The settings page language rows now call `i18n::set_language` (first-class
+selection instead of the J11 no-op stub, which was recorded as such); the
+loader rebuilds the active bundle lazily on the next lookup (Mutex-held
+tag + bundle pair; rebuild is one catalog parse, ~2,960 messages, off the
+frame path's hot loop). `from_tag` negotiation mirrors the shipped
+posture (BCP-47 prefix match, zh-Hant/TW/HK → zh-TW, other zh → zh-CN,
+unknown → en-US). Test: en-US → de (`General` → `Allgemein`) → unknown
+tag falls back; 24/24 tests green. Note for parallel tests: the active
+language is process-global (like the shipped loader's non-test path);
+the shell's tests set it explicitly and restore en-US semantics via the
+fallback assertion order — future debug-fixture work should prefer the
+shipped thread-local test posture if parallelism grows.

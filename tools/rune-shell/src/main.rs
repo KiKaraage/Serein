@@ -791,15 +791,20 @@ fn settings_page(s: &App) -> El {
     page = page.child(text(i18n::translate("rune-nav-settings")).key("settings-title"));
     page = page.child(text(i18n::translate("language-label")).key("settings-language-label"));
     for tag in i18n::tags() {
+        let tag = tag.to_owned();
+        let label_tag = tag.clone();
         page = page.child(
             el()
                 .key(format!("lang-{tag}"))
                 .w_full()
                 .h(32.0)
-                .on_press(|_a: &mut App| {})
+                .on_press(move |a: &mut App| {
+                    i18n::set_language(&tag);
+                    a.core.revision += 1;
+                })
                 .child(text(i18n::translate("language-system"))),
         );
-        let _ = tag;
+        let _ = label_tag;
     }
     let _ = s;
     page

@@ -1,0 +1,257 @@
+//! Content-addressed image decoding, embedded RGB ICC-to-sRGB colour management, linear-light mip
+//! generation, dynamic pixel buffers (`pixels`), SVG, AVIF, JPEG XL and OpenEXR codecs, OS app icon rasterization
+//! and surface placement math. Decode, ICC conversion and mip generation run off the UI thread on
+//! shared decoder workers, never in a view or a render frame. Apps normally reach this crate
+//! through `rune` (`rune::image`, `rune::Pixels`).
+
+use std::sync::{Arc, OnceLock};
+
+pub(crate) mod animated;
+mod app_icon;
+mod atlas;
+mod avif;
+mod blocks;
+mod cache;
+#[doc(hidden)]
+pub mod color_info;
+mod cover;
+mod decode;
+mod decoded;
+#[cfg(test)]
+mod decode_tests;
+mod exr;
+mod freedesktop;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod freedesktop_tests;
+mod from_url;
+mod gpu_only;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod gpu_only_tests;
+mod gpu_upload;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod gpu_upload_tests;
+#[cfg(any(test, feature = "svg", all(target_arch = "wasm32", target_os = "unknown")))]
+mod gzip;
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg")), allow(dead_code))]
+mod header;
+mod heif;
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+mod icc;
+#[cfg(test)]
+mod icc_tests;
+mod image;
+mod jxl;
+pub(crate) mod ktx2;
+mod limits;
+mod lottie;
+#[cfg(test)]
+mod mip_tests;
+mod mips;
+mod pdf;
+#[doc(hidden)]
+pub mod pixels;
+#[doc(hidden)]
+pub mod place;
+mod probe;
+mod readback;
+mod residency;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod residency_tests;
+mod scaled;
+#[cfg(test)]
+mod scaled_tests;
+mod shelf;
+mod slots;
+mod svg;
+#[cfg(test)]
+mod tests;
+
+pub use animated::AnimationControl;
+pub use app_icon::app_icon_rgba;
+#[doc(hidden)]
+pub use blocks::BlockPageMeta;
+pub use blocks::{BlockFormat, Blocks};
+pub use cache::{ImageCache, RgbaError};
+pub use color_info::{
+    ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer,
+    pq_eotf, pq_inv_eotf,
+};
+pub use cover::raster_rgba_cover;
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[doc(hidden)]
+pub use decode::png_rgba_bytes;
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+pub use decode::png_rgba8;
+pub use freedesktop::themed_icon_rgba;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[doc(hidden)]
+pub use from_url::font_file;
+#[doc(hidden)]
+pub use gpu_upload::{
+    BlockUploadInfo, GpuImageHandle, GpuImageUploader, GpuResidentSlot, GpuUploadPayload,
+    PublishedTail, STANDALONE_IMAGE_THRESHOLD, StandalonePageMeta, register_gpu_uploader,
+    unregister_gpu_uploader,
+};
+pub use heif::HeifError;
+pub use image::Image;
+pub use limits::ImageLimits;
+pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};
+#[doc(hidden)]
+pub use mips::downsample_rgba_to as downsample_rgba;
+#[doc(hidden)]
+pub use mips::scaled_dimensions;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use mips::take_sub_mip_builds_on_current_thread;
+pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
+pub use pixels::Pixels;
+pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
+pub use probe::{RasterInfo, probe_raster};
+#[doc(hidden)]
+pub use readback::CopyPixels;
+pub use readback::FrameRgba;
+pub use residency::{BUDGET_HEAD_THRESHOLD, GpuBudget, GpuStats};
+#[doc(hidden)]
+pub use residency::{
+    GpuHeadControl, HeadLookup, HeadRegistration, HeadState, block_head_bytes, device_scope,
+    evict_device as evict_budget_device, evict_device_tails, first_tail_level, gpu_budget_active,
+    head_mip_count, is_budget_head_level, is_budget_tail_level, pin_atlas_for_submit,
+    register_device_tail_page, rgba_head_bytes, unpin_atlas_after_submit,
+    unregister_device_tail_page,
+};
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use residency::{
+    head_state_for_test, purge_all_volatile_for_test, reset_residency_for_test,
+    set_mock_purgeable_for_test,
+};
+#[doc(hidden)]
+pub use shelf::{
+    SharedTailPageRef, TailPageMeta, TailShelfAllocator, tail_page_dimensions,
+    tail_page_logical_bytes,
+};
+pub use svg::sanitize::{
+    SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
+};
+#[doc(hidden)]
+pub use svg::svg_rgba;
+pub use svg::svg_rgba_cover;
+
+// Sibling modules and the crate's tests still reach these through the crate root.
+pub(crate) use decode::icon_pixels;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use decode::read_regular_file;
+#[cfg(test)]
+pub(crate) use decode::{DECODERS, browser_decodes, decode, decode_scaled, wanted};
+pub(crate) use gpu_only::{GpuOnlyImage, ReloadSpec};
+pub(crate) use image::Input;
+#[cfg(test)]
+use mips::byte;
+#[cfg(test)]
+use mips::mip_chain;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+use mips::mip_chain_eager;
+
+/// Rust-heap breakdown gauge tracking `ImageAtlas` CPU slot/page tables, `ImageCache` index
+/// storage, and `Decoded` pixel/mip heap bytes (strictly disjoint from `rune.image.lottie`).
+pub(crate) static IMAGE_CACHES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.image.caches");
+
+/// Largest image side Rune decodes or accepts on native and web: 8192 pixels, so 8-bit RGBA
+/// stays within [`MAX_ALLOC`] before mips.
+pub(crate) const MAX_SIDE: u32 = 8192;
+/// Largest total pixel count Rune decodes by default (`8192 × 8192`, 256 MiB as RGBA8).
+pub(crate) const MAX_PIXELS: u64 = (MAX_SIDE as u64) * (MAX_SIDE as u64);
+/// Largest decoded raster buffer Rune allocates: 256 MiB.
+pub(crate) const MAX_ALLOC: u64 = 256 * 1024 * 1024;
+
+pub type ImageId = [u8; 32];
+
+/// Colour gamut of a decoded image's stored 8-bit pixels.
+///
+/// All variants share the sRGB transfer curve so hardware `Rgba8UnormSrgb` sampling and
+/// linear-light mip generation work without changing atlas texture format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ColorGamut {
+    /// Standard sRGB gamut (untagged images, sRGB profiles, and non-P3 ICC profiles converted to
+    /// sRGB).
+    #[default]
+    Srgb,
+    /// Apple Display P3 primaries with the sRGB transfer curve (D65 white point).
+    DisplayP3,
+    /// ITU-R BT.2020 (Rec. 2020) primaries (D65 white point).
+    Bt2020,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageError(pub String);
+
+impl std::fmt::Display for ImageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for ImageError {}
+
+pub(crate) use decoded::{Decoded, Mip, MipChain};
+pub(crate) struct DecodeFailure {
+    pub error: ImageError,
+    pub not_found: bool,
+}
+impl DecodeFailure {
+    pub(crate) fn not_found(msg: impl Into<String>) -> Self {
+        Self { error: ImageError(msg.into()), not_found: true }
+    }
+}
+impl From<ImageError> for DecodeFailure {
+    fn from(error: ImageError) -> Self { Self { error, not_found: false } }
+}
+
+pub(crate) enum DecodedSlot {
+    Retained(Arc<Decoded>),
+    GpuOnly(Arc<GpuOnlyImage>),
+}
+
+struct State {
+    id: ImageId,
+    pixels: Pixels,
+    decoded: OnceLock<Result<DecodedSlot, DecodeFailure>>,
+    reload: std::sync::Mutex<Option<ReloadSpec>>,
+    gpu: Arc<gpu_upload::GpuResidentSlot>,
+    waker: Option<rune_core::Waker>,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
+}
+
+impl State {
+    #[cfg(test)]
+    pub(crate) fn new(id: ImageId, pixels: Pixels) -> Self {
+        Self::new_with_reload_and_waker(id, pixels, None, None)
+    }
+
+    pub(crate) fn new_with_reload_and_waker(
+        id: ImageId,
+        pixels: Pixels,
+        reload: Option<ReloadSpec>,
+        waker: Option<rune_core::Waker>,
+    ) -> Self {
+        Self {
+            id,
+            pixels,
+            decoded: OnceLock::new(),
+            reload: std::sync::Mutex::new(reload),
+            gpu: Arc::new(gpu_upload::GpuResidentSlot::new()),
+            waker,
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            fetch_cancel: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl Drop for State {
+    fn drop(&mut self) {
+        let cancel_id = self.fetch_cancel.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if cancel_id != 0 {
+            from_url::cancel_fetch(cancel_id);
+        }
+    }
+}

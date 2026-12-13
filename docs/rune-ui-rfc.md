@@ -1123,3 +1123,12 @@ language is process-global (like the shipped loader's non-test path);
 the shell's tests set it explicitly and restore en-US semantics via the
 fallback assertion order — future debug-fixture work should prefer the
 shipped thread-local test posture if parallelism grows.
+
+### J17 — 2026-12-13: member list groups + presence
+
+`member_list` now renders the shipped slot shape faithfully: `Group`
+slots as section headers, `Person` slots as nick-or-name rows with a
+presence dot (online/idle/dnd/offline colours) and custom status text,
+bounded at 64 rendered slots (lazy paging for large guilds is a later
+surface; the shipped state already windows slots at 200). Verified with
+a synthetic `MemberList` fixture through the real Runtime (25/25 tests).

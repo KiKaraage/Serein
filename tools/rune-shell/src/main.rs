@@ -464,16 +464,51 @@ fn channel_list(s: &App) -> El {
     list
 }
 
+/// Member list with role-group headers (shipped shape): `Group` slots are
+/// section headers ("online"/"offline"/role names), `Person` slots are
+/// rows with nick-or-name + status dot. Bounded at 64 slots rendered;
+/// lazy loading for >200-member guilds is a later surface.
 fn member_list(s: &App) -> El {
     let mut list = col().key("members").w(240.0).h_full();
     if let Some(members) = &s.core.members {
-        for slot in members.slots.iter().flatten().take(64) {
-            if let model::MemberSlot::Person(member) = slot {
-                let name = member
-                    .nick
-                    .clone()
-                    .unwrap_or_else(|| member.user.name.clone());
-                list = list.child(text(name));
+        for slot in members.slots.iter().take(64) {
+            match slot {
+                Some(model::MemberSlot::Group(label)) => {
+                    list = list.child(
+                        el()
+                            .key("member-group")
+                            .w_full()
+                            .h(28.0)
+                            .child(text(label.clone()).key("group-label")),
+                    );
+                }
+                Some(model::MemberSlot::Person(member)) => {
+                    let name = member
+                        .nick
+                        .clone()
+                        .unwrap_or_else(|| member.user.name.clone());
+                    let mut row_el = el()
+                        .key(format!("member-{}", member.user.id.0))
+                        .w_full()
+                        .h(36.0)
+                        .child(text(name).key("member-name"));
+                    let dot = match member.status.as_deref() {
+                        Some("online") => Color::srgb(0x23a55a),
+                        Some("idle") => Color::srgb(0xf0b232),
+                        Some("dnd") => Color::srgb(0xf23f43),
+                        _ => Color::srgb(0x80848e),
+                    };
+                    row_el = row_el.child(
+                        el().key("presence-dot").w(10.0).h(10.0).fill(dot),
+                    );
+                    if let Some(cs) = &member.custom_status {
+                        if !cs.is_empty() {
+                            row_el = row_el.child(text(cs.clone()).key("custom-status"));
+                        }
+                    }
+                    list = list.child(row_el);
+                }
+                None => {}
             }
         }
     }
@@ -1084,6 +1119,74 @@ mod tests {
         let atts = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("attachment-"))).count();
         assert!(embeds >= 1, "embed cards mounted: {embeds}");
         let _ = atts; // attachment fixture lands with load_page states (below)
+    }
+
+    fn demo_with_members() -> client_core::State {
+        // Synthetic MemberList (shipped ui test shape): group headers +
+        // person rows with statuses. Fixture-only, offline.
+        let mut state = test_support::chat_demo_state();
+        let member = |id: u64, name: &str, status: Option<&str>| {
+            model::MemberSlot::Person(model::Member {
+                user: model::User {
+                    id: model::Id(id),
+                    name: name.into(),
+                    avatar: None,
+                    webhook: false,
+                    kind: Default::default(),
+                    discriminator: 0,
+                    username: None,
+                    primary_guild: None,
+                    cosmetics: None,
+                },
+                nick: None,
+                roles: vec![],
+                status: status.map(Into::into),
+                custom_status: None,
+                activities: vec![],
+                clients: Default::default(),
+            })
+        };
+        state.members = Some(model::MemberList {
+            guild: Some(model::Id(10)),
+            channel: model::Id(20),
+            request: 1,
+            start: 0,
+            slots: vec![
+                Some(model::MemberSlot::Group("online".into())),
+                Some(member(1, "You (synthetic)", Some("online"))),
+                Some(member(2, "Robin (synthetic)", Some("idle"))),
+                Some(model::MemberSlot::Group("offline".into())),
+                Some(member(3, "Fern (synthetic)", None)),
+            ],
+            total: 5,
+            lazy: false,
+            freshness: model::Freshness::Fresh,
+            groups: vec![("online".into(), 2), ("offline".into(), 1)],
+            ranges: vec![],
+        });
+        state.revision += 1;
+        state
+    }
+
+    #[test]
+    fn member_list_groups_and_presence_render() {
+        let mut rt = Runtime::new(
+            App::seeded(demo_with_members()),
+            view,
+            (1120.0, 760.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        for _ in 0..4 { rt.frame(1.0 / 120.0); }
+        assert!(has_key(&rt, "members"), "members column mounted");
+        let groups = rt.elements().iter().filter(|e| e.key.as_deref() == Some("member-group")).count();
+        let people = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("member-"))).count();
+        assert!(groups >= 1, "group headers: {groups}");
+        assert!(people >= 1, "member rows: {people}");
+        assert!(
+            rt.elements().iter().any(|e| e.key.as_deref() == Some("presence-dot")),
+            "presence dots painted"
+        );
     }
 
     #[test]

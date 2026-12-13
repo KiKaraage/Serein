@@ -1,0 +1,26 @@
+[package]
+name = "rune-shell"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Milestone-1 gate shell (docs/rune-ui-rfc.md §11, journal J4): smallest
+# linked Rune binary against the vendored tree, trimmed features
+# (opencode-rune template: default-features = false + hunspell + media),
+# plus png/x11/dbus/accessibility so headless --snap/--tree and a real
+# window both work. Deliberately NOT a shipped-workspace member yet: it
+# lives outside the workspace (own [workspace] below, excluded in the root
+# manifest) until the Q1 gate passes.
+[dependencies]
+rune = { path = "../../vendor/rune/crates/rune", default-features = false, features = ["accessibility", "dbus", "hunspell", "media", "png", "x11"] }
+
+[workspace]
+
+# Rune's forks must be patched in the consuming workspace root (RFC §3).
+[patch.crates-io]
+wgpu-hal = { path = "../../vendor/rune/vendor/wgpu-hal" }
+naga = { path = "../../vendor/rune/vendor/naga" }
+winit = { path = "../../vendor/rune/vendor/winit" }
+sctk-adwaita = { path = "../../vendor/rune/vendor/sctk-adwaita" }
+parley_engine = { path = "../../vendor/rune/vendor/parley_engine" }

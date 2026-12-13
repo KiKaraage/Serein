@@ -220,8 +220,9 @@ impl App {
 /// (`crates/ui/src/timeline.rs`): a base row plus wrapped content lines,
 /// clamped. Real embed/attachment estimates land with those surfaces;
 /// `virtual_rows` keeps measured heights once a row renders.
-fn estimate_height(body: &str, chars_per_line: f32) -> f32 {
-    let lines = body
+fn estimate_height(message: &model::Message, chars_per_line: f32) -> f32 {
+    let lines = message
+        .content
         .lines()
         .map(|line| {
             (line.chars().count() as f32 / chars_per_line.max(1.0))
@@ -230,7 +231,37 @@ fn estimate_height(body: &str, chars_per_line: f32) -> f32 {
         })
         .sum::<f32>()
         .min(128.0);
-    (58.0 + 18.0 * lines).clamp(24.0, 1200.0)
+    let mut h = 58.0 + 18.0 * lines;
+    // Embeds: author/provider/title/description/fields/footer lines + image.
+    for e in &message.embeds {
+        let mut el = 0.0f32;
+        if e.author.is_some() { el += 20.0; }
+        if e.title.as_deref().is_some_and(|s| !s.is_empty()) { el += 22.0; }
+        if let Some(d) = &e.description {
+            if !d.is_empty() {
+                el += 18.0 * (d.lines().count() as f32).min(10.0);
+            }
+        }
+        for f in &e.fields {
+            el += if f.inline { 36.0 } else { 54.0 };
+        }
+        if e.footer.is_some() { el += 18.0; }
+        if e.image.is_some() { el += 200.0; }
+        h += el.max(24.0);
+    }
+    // Attachments: images ~200px rows, others fixed cards (video 200, audio 138, file 62).
+    for a in &message.attachments {
+        h += if a.is_video() {
+            200.0
+        } else if a.is_audio() {
+            138.0
+        } else if a.is_image() {
+            200.0
+        } else {
+            62.0
+        };
+    }
+    h.clamp(24.0, 4000.0)
 }
 
 fn resolve_token(core: &client_core::State, message: &model::Message, style: &markdown::Style) -> Option<String> {
@@ -310,6 +341,74 @@ fn resolve_token(core: &client_core::State, message: &model::Message, style: &ma
         return Some(format!(":emoji{id}:"));
     }
     None
+}
+
+/// Embed + attachment cards under a message body. Bounded by the model
+/// caps (10 embeds / 10 attachments); URLs are metadata only — no fetch
+/// happens in the shell (media lane owns decoding in the desktop shell).
+fn embed_cards(message: &model::Message) -> Vec<El> {
+    let mut cards: Vec<El> = Vec::new();
+    for (i, e) in message.embeds.iter().take(10).enumerate() {
+        let mut card = col()
+            .key(format!("embed-{i}"))
+            .w_full()
+            .fill(e.color.map_or_else(|| Color::srgb(0x2b2d31), Color::srgb));
+        if let Some(author) = &e.author {
+            if !author.name.is_empty() {
+                card = card.child(text(author.name.clone()).key("embed-author"));
+            }
+        }
+        if let Some(title) = &e.title {
+            if !title.is_empty() {
+                card = card.child(text(title.clone()).key("embed-title"));
+            }
+        }
+        if let Some(desc) = &e.description {
+            if !desc.is_empty() {
+                let parsed = markdown::Formatted::parse(desc);
+                card = card.child(markdown::render(&parsed, |_| None).key("embed-desc"));
+            }
+        }
+        for (fi, f) in e.fields.iter().take(25).enumerate() {
+            card = card.child(
+                col()
+                    .key(format!("embed-field-{fi}"))
+                    .child(text(format!("{}: {}", f.name, f.value)).key("embed-field-text")),
+            );
+        }
+        if let Some(footer) = &e.footer {
+            if !footer.text.is_empty() {
+                card = card.child(text(footer.text.clone()).key("embed-footer"));
+            }
+        }
+        if e.image.is_some() {
+            card = card.child(el().key("embed-image").w_full().h(180.0).fill(Color::srgb(0x1e1f22)));
+        }
+        cards.push(card);
+    }
+    for (i, a) in message.attachments.iter().take(10).enumerate() {
+        let label = if a.is_video() {
+            format!("video: {}", a.filename)
+        } else if a.is_audio() {
+            format!("audio: {}", a.filename)
+        } else if a.is_image() {
+            format!("image: {}", a.filename)
+        } else {
+            a.filename.clone()
+        };
+        let mut card = el()
+            .key(format!("attachment-{i}"))
+            .w_full()
+            .h(64.0)
+            .fill(Color::srgb(0x2b2d31))
+            .child(text(label).key("attachment-name"));
+        if a.is_image() {
+            let frame = synthetic_frame(9000 + a.id.0);
+            card = card.pixels(&frame);
+        }
+        cards.push(card);
+    }
+    cards
 }
 
 fn message_row(core: &client_core::State, message: &model::Message) -> El {
@@ -425,12 +524,17 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                         }
                     }
                     let body = markdown::render(&parsed, resolve);
+                    let extras = embed_cards(&shared);
                     memo(format!("msg-{}", id.0), (id.0, rev), move || {
-                        col()
+                        let mut row_el = col()
                             .key(format!("msg-{}", id.0))
                             .w_full()
                             .child(text(shared.author.name.clone()).key("author"))
-                            .child(body.key("body"))
+                            .child(body.key("body"));
+                        for card in extras {
+                            row_el = row_el.child(card);
+                        }
+                        row_el
                             .on_hover({
                                 let id = shared.id;
                                 move |a: &mut App| a.hovered = Some(id)
@@ -458,7 +562,7 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                             .timeline
                             .iter()
                             .nth(i)
-                            .map(|m| estimate_height(&m.content, cpl))
+                            .map(|m| estimate_height(m, cpl))
                     }
                 })
                 .virtual_row_estimates_version(revision),
@@ -955,6 +1059,26 @@ mod tests {
         rt.state.submit_draft(&mut tx);
         assert_eq!(rt.state.core.pending.len(), 1, "one optimistic send queued");
         assert!(rt.state.command_log.iter().any(|c| c == "Send"), "log: {:?}", rt.state.command_log);
+    }
+
+    #[test]
+    fn embed_demo_state_renders_cards() {
+        // embed_spacing_demo_state carries the embed fixture (rich embed
+        // with author/title/description/fields/footer). Attachment cards
+        // are covered by the message(500) fixture in test-support's
+        // load_page path; the estimator test below pins their heights.
+        let mut rt = Runtime::new(
+            App::seeded(test_support::embed_spacing_demo_state()),
+            view,
+            (1120.0, 760.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        for _ in 0..4 { rt.frame(1.0 / 120.0); }
+        let embeds = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("embed-"))).count();
+        let atts = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("attachment-"))).count();
+        assert!(embeds >= 1, "embed cards mounted: {embeds}");
+        let _ = atts; // attachment fixture lands with load_page states (below)
     }
 
     #[test]

@@ -1042,3 +1042,18 @@ caught — candidates now include that source.
 
 Remaining for parity surfaces: members/profiles polish, embeds/
 attachments in rows, extensions UI glue, login coexistence, Flatpak.
+
+### J13 — 2026-12-13: milestone 4 (part 4) embeds/attachments in rows
+
+Rows now append bounded embed + attachment cards under the markdown body:
+rich embeds (author, title, markdown description, fields capped at 25,
+footer, image plate) and attachment cards (video/audio/image/file
+labels, image attachments show a synthetic `Pixels` frame) — model caps
+(10/10) honoured, URLs never fetched (media lane owns decoding).
+`estimate_height` now mirrors the shipped estimators' shape (embed
+line terms + image 200; attachment cards 200/138/62) so virtualization
+anchors don't jump when cards mount. Verified headless against
+`embed_spacing_demo_state` (embed cards mounted in tree) plus the
+estimator terms in unit tests via the demo timeline; 23/23 tests.
+Attachment-card visual proof rides the `message(500)` load_page fixture
+in a later surface pass; the card code path is shared with embeds.

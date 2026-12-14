@@ -49,8 +49,38 @@ btls-sys = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4d
 tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
 
 # Rune's forks must be patched in the consuming workspace root (RFC §3).
+wgpu = { path = "../../vendor/rune/vendor/wgpu" }
 wgpu-hal = { path = "../../vendor/rune/vendor/wgpu-hal" }
 naga = { path = "../../vendor/rune/vendor/naga" }
 winit = { path = "../../vendor/rune/vendor/winit" }
 sctk-adwaita = { path = "../../vendor/rune/vendor/sctk-adwaita" }
 parley_engine = { path = "../../vendor/rune/vendor/parley_engine" }
+
+# Release profile mirrors upstream Rune's workspace release profile
+# (opt-level = "s", lto = "thin", codegen-units = 1, strip = "symbols"),
+# plus the six opt-level = 3 leaf pins upstream keeps fast: this shell is
+# its own workspace and does not inherit the vendored root's profiles, so
+# without this section it would silently ship at cargo defaults
+# (opt-level 3, no LTO, unstripped). The wasmi opt-level = "z" pins are
+# intentionally omitted: the shell graph's wasmi 2.0.4 family arrives via
+# shipped crates (extensions), not Rune's optional `math` sandbox, and
+# upstream's z pins exist to shrink that interpreter. Recorded in
+# docs/rune-ui-rfc.md journal J22.
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.rune-motion]
+opt-level = 3
+[profile.release.package.rune-paint]
+opt-level = 3
+[profile.release.package.rune-taffy]
+opt-level = 3
+[profile.release.package.zeno]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.rune-tiny-skia-path]
+opt-level = 3

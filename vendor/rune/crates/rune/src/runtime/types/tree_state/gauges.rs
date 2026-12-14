@@ -113,21 +113,37 @@ impl TreeState {
         &self,
         memo: Option<&crate::memo::MemoCache>,
     ) -> usize {
-        let mut seen: HashSet<usize> = HashSet::default();
+        let mut seen = self.seen_scratch.borrow_mut();
+        seen.clear();
         if let Some(cache) = memo
             && !cache.is_empty()
         {
             cache.seed_owned_rc_addrs(&mut seen);
         }
-        self.retained_bytes_inner(false, &mut seen)
+        let bytes = self.retained_bytes_inner(false, &mut seen);
+        let cap = seen.len().saturating_mul(2).max(64);
+        seen.clear();
+        if seen.capacity() > cap.saturating_mul(2).saturating_add(16) {
+            seen.shrink_to(cap);
+        }
+        bytes
+    }
+
+    /// Releases `seen_scratch` heap storage when the window hides (`release_hidden`).
+    #[inline]
+    pub(in crate::runtime) fn clear_seen_scratch(&mut self) {
+        *self.seen_scratch.get_mut() = HashSet::default();
     }
 
     /// Retained heap bytes with a boolean fallback (`memo_active`) for callers without a
     /// `MemoCache` reference; skips shared `Rc`s when `memo_active` is true.
     #[cfg(test)]
     pub(in crate::runtime) fn retained_bytes(&self, memo_active: bool) -> usize {
-        let mut seen: HashSet<usize> = HashSet::default();
-        self.retained_bytes_inner(memo_active, &mut seen)
+        let mut seen = self.seen_scratch.borrow_mut();
+        seen.clear();
+        let bytes = self.retained_bytes_inner(memo_active, &mut seen);
+        seen.clear();
+        bytes
     }
 
     fn retained_bytes_inner(&self, skip_shared: bool, seen: &mut HashSet<usize>) -> usize {
@@ -163,8 +179,8 @@ impl TreeState {
                     .saturating_add(rc_hdr)
                     .saturating_add(n.path.len());
             }
-            if let Some(k) = n.key.as_ref()
-                && count_shared(Rc::strong_count(k), k.as_ref(), skip_shared, seen)
+            if let Some((strong, k)) = n.key.shared_heap_info()
+                && count_shared(strong, k, skip_shared, seen)
             {
                 key_bytes = key_bytes.saturating_add(rc_hdr).saturating_add(k.len());
             }
@@ -229,6 +245,15 @@ impl TreeState {
         .saturating_add(self.input_indices.retained_bytes())
         .saturating_add(self.node_index.retained_bytes())
         .saturating_add(map_cap_bytes(&self.path_ids))
+        .saturating_add(vec_cap_bytes(&self.pinned_unmounted_paths))
+        .saturating_add(
+            self.pinned_unmounted_paths
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>(),
+        )
+        .saturating_add(vec_cap_bytes(&self.retired_paths))
+        .saturating_add(self.retired_paths.iter().map(String::capacity).sum::<usize>())
         .saturating_add(map_cap_bytes(&self.exit_slots))
         .saturating_add(self.tables.retained_bytes())
         .saturating_add(self.key_index.retained_bytes())
@@ -242,14 +267,33 @@ impl TreeState {
     ) {
         if procwatch::gauges_enabled() {
             self.nodes_gauge.set(self.retained_bytes_with_memo(memo));
+            NodeColdSlot::sync_extra_pool_gauge();
         }
     }
 
-    /// Compacts saturated `NodeTables` (when `spare_nodes` is empty) and syncs
-    /// `rune.runtime.nodes` on `TreeState::rest` / `release_hidden`.
+    /// Compacts saturated `NodeTables` (when `spare_nodes` is empty), trims or clears the
+    /// recycled `Box<NodeExtra>` pool (and arms the post-`memo`/`parked` rest/trim hook), and
+    /// syncs `rune.runtime.nodes` on `TreeState::rest` / `release_hidden`.
     #[inline]
     pub(in crate::runtime) fn sync_nodes_gauge(&mut self, memo: Option<&crate::memo::MemoCache>) {
         self.maybe_compact_tables();
+        if self.spare_nodes.capacity() == 0 {
+            if self.pinned_unmounted_paths.is_empty() {
+                self.pinned_unmounted_paths = Vec::new();
+            } else {
+                crate::runtime::rest::shrink_vec(&mut self.pinned_unmounted_paths, 16);
+            }
+            self.retired_paths = Vec::new();
+            NodeColdSlot::arm_post_rest_pool_target(0);
+            NodePath::clear_retired();
+            NodeColdSlot::clear_extra_pool();
+        } else {
+            let keep = self.nodes.len().max(64);
+            crate::runtime::rest::shrink_vec(&mut self.pinned_unmounted_paths, 16);
+            crate::runtime::rest::shrink_vec(&mut self.retired_paths, 16);
+            NodeColdSlot::arm_post_rest_pool_target(keep);
+            NodeColdSlot::trim_extra_pool(keep);
+        }
         self.sync_nodes_gauge_only(memo);
     }
 }

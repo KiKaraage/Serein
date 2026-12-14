@@ -196,11 +196,11 @@ pub(super) fn same_el_cold_other(a: &ElCold, b: &ElCold) -> bool {
         focus: _,
         memo: _,
         input: _,
-        transition,
         a11y: _,
         label: _,
         help: _,
-        motion,
+        trace_name,
+        trace_namespace,
         time_scale,
         scroll,
         scroll_axes,
@@ -211,8 +211,8 @@ pub(super) fn same_el_cold_other(a: &ElCold, b: &ElCold) -> bool {
         trailing_space_on_double_click,
         freeze_while_selected,
     } = b;
-    a.motion == *motion
-        && opt_box_eq(&a.transition, transition)
+    a.trace_name == *trace_name
+        && a.trace_namespace == *trace_namespace
         && a.scroll == *scroll
         && a.scroll_axes == *scroll_axes
         && f32_eq(a.time_scale, *time_scale)
@@ -226,8 +226,8 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
     let crate::el::ElRare {
         looping,
         loop_times,
-        trace_name,
-        trace_namespace,
+        transition,
+        motion,
         ride_bottom,
         role: _,
         live: _,
@@ -263,6 +263,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         virtual_rows_append_only,
         virtual_selection_skip_eager,
         virtual_overscan,
+        virtual_fill,
         virtual_row_heights,
         virtual_row_heights_version,
         virtual_row_estimates,
@@ -300,8 +301,8 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
     } = b;
     opt_box_eq(&a.looping, looping)
         && a.loop_times == *loop_times
-        && a.trace_name == *trace_name
-        && a.trace_namespace == *trace_namespace
+        && opt_box_eq(&a.transition, transition)
+        && a.motion == *motion
         && a.ride_bottom == *ride_bottom
         && a.above == *above
         && a.above_boundary == *above_boundary
@@ -333,6 +334,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan
+        && a.virtual_fill == *virtual_fill
         && a.virtual_row_heights.is_some() == virtual_row_heights.is_some()
         && a.virtual_row_heights_version == *virtual_row_heights_version
         && a.virtual_row_estimates.is_some() == virtual_row_estimates.is_some()

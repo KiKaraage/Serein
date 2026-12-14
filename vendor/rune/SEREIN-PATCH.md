@@ -1,9 +1,10 @@
 # Vendored Rune for Serein
 
-Source: `anomalyco/rune` at `6310d14246e7dc3955f74990ef5604388c18e086`
-("feat(node-graph): add HitSpace, EdgeStroke, PortShape, PortStyle, and
-port_view (#7053)"), MIT. Vendored 2026-12-13; rev-bumped 2026-12-14
-(previously be0b669b, journal J8/J19) for the parallel Rune UI port
+Source: `anomalyco/rune` at `a817ed3c46eb1dd930d62928e90cc3eb87308d60`
+("perf(hot,cli): single-frame HotViewSlot runtime dispatch, unfocused
+urgent bypass, and opt-in shared dylib foundation (#7226)"), MIT.
+Vendored 2026-12-13; rev-bumped 2026-12-14 (6310d1424, journal J19) and
+again at journal J22 (139 upstream commits) for the parallel Rune UI port
 (`docs/rune-ui-rfc.md` §3, §12); see that RFC for the decision record.
 
 This tree is **not** a `cargo package` snapshot like `vendor/egui`. Upstream
@@ -20,16 +21,19 @@ upstream git checkout at the pinned revision:
   `tools/`, `demo/`, `site/`, `ios/`, `perf/`, `research/`, and `scripts/`,
   are not vendored. Add a crate here when the port needs it, and record it in
   the RFC journal.
-- `vendor/` holds upstream's own patched fork crates (`winit`, `wgpu-hal`,
-  `naga`, `sctk-adwaita`, `parley_engine`, each with its upstream `.patch`
-  file alongside unmodified) and the renamed patched AccessKit adapters
+- `vendor/` holds upstream's own patched fork crates (`wgpu`, `winit`,
+  `wgpu-hal`, `naga`, `sctk-adwaita`, `parley_engine`, each with its
+  upstream `.patch` file alongside unmodified; `wgpu` is the sixth fork,
+  vendored since journal J22, with `wgpu = { path = "vendor/wgpu" }` in
+  the root `[patch.crates-io]` and `"vendor/wgpu"` in the workspace
+  `exclude`) and the renamed patched AccessKit adapters
   (`accesskit_unix`, `accesskit_windows`, `accesskit_macos`,
   `accesskit_atspi_common`) plus `tiny-skia-path`. These are upstream files,
   copied as-is.
 - The root `Cargo.toml` is a new vendored-workspace manifest derived from
   upstream's root manifest: same `[workspace.dependencies]` external pins and
   `[workspace.lints]`, workspace members limited to the vendored crates, and
-  the five fork crates wired as `[patch.crates-io]` path entries pointing at
+  the six fork crates wired as `[patch.crates-io]` path entries pointing at
   `vendor/` inside this tree (upstream documents that apps must patch these
   because a dependency's `[patch]` does not apply). Upstream `rust-toolchain.toml`
   (1.99.1) is not vendored; Serein builds with its pinned 1.100.1 toolchain

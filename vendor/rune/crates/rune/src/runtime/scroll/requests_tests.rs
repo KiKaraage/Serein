@@ -108,7 +108,7 @@ impl Old {
 
 fn drive(requests: &mut Requests, input: Input) -> Placement {
     let anchor = |v: &str, p: &str, header: Option<&str>| Keep { path: p.into(), viewport: v.into(), was: 7.0, virtual_row: None,
-        hold: header.map(|h| Hold { path: h.into(), inset: 1.0, just_finished_give: false, just_finished_shut: false }), fallbacks: Vec::new(), explicit: false };
+        hold: header.map(|h| Hold { path: h.into(), inset: 1.0, just_finished_give: false, just_finished_shut_frames: 0 }), fallbacks: Vec::new(), explicit: false };
     let effects = match input {
         CaptureKey { viewport, virtualized, header } => requests.step(Event::Arrive(Request::Capture(Keep { virtual_row:
             virtualized.then(|| ("list".into(), "row".into(), 3.0)), ..anchor(viewport, "item", header) }))),
@@ -250,7 +250,7 @@ fn glide_reveal_state_machine_transitions_and_cancellations() {
     assert!(matches!(state, GlideRevealState::Approaching { estimated_end, detached: false, .. } if (estimated_end - 2000.0).abs() < 1e-6));
 
     // Tick outside overscan window stays Approaching with zero effects.
-    let eff = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 1650.0, viewport_h: 200.0, gliding: true });
+    let eff = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 1650.0, viewport_h: 200.0, gliding: true, frame: 1 });
     assert_eq!(eff, Effects::none());
     assert!(matches!(state, GlideRevealState::Approaching { .. }));
 
@@ -259,7 +259,7 @@ fn glide_reveal_state_machine_transitions_and_cancellations() {
     assert!(matches!(state, GlideRevealState::Approaching { detached: true, .. }));
 
     // Entering destination overscan window transitions Approaching -> SettlingExact + RefineExact.
-    let eff = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 1820.0, viewport_h: 200.0, gliding: true });
+    let eff = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 1820.0, viewport_h: 200.0, gliding: true, frame: 2 });
     assert_eq!(eff, Effects::one(GlideRevealEffect::RefineExact));
     assert!(matches!(state, GlideRevealState::SettlingExact { passes_left, detached: true, .. } if passes_left == GLIDE_SETTLE_PASSES));
 
@@ -329,7 +329,7 @@ fn glide_reveal_state_machine_transitions_and_cancellations() {
     let _ = step_glide_reveal(&mut state, GlideRevealEvent::NewTail { viewport: "root/vp", key: "r120" });
     assert!(matches!(&state, GlideRevealState::Approaching { reveal, .. } if reveal.key == "r120" && reveal.scope.is_none()));
     // Enter SettlingExact, then target shifts > viewport away -> re-approaches with decremented shared budget.
-    let _ = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 2400.0, viewport_h: 200.0, gliding: true });
+    let _ = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 2400.0, viewport_h: 200.0, gliding: true, frame: 3 });
     let eff = step_glide_reveal(
         &mut state,
         GlideRevealEvent::Refined {
@@ -344,7 +344,7 @@ fn glide_reveal_state_machine_transitions_and_cancellations() {
     assert_eq!(eff, Effects::one(GlideRevealEffect::Retarget { target_offset: 3200.0, detached: false }));
     assert!(matches!(state, GlideRevealState::Approaching { passes_left, .. } if passes_left == GLIDE_SETTLE_PASSES - 1));
     // Re-entering SettlingExact preserves decremented passes_left (never resets).
-    let _ = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 3100.0, viewport_h: 200.0, gliding: false });
+    let _ = step_glide_reveal(&mut state, GlideRevealEvent::Tick { offset: 3100.0, viewport_h: 200.0, gliding: false, frame: 4 });
     assert!(matches!(state, GlideRevealState::SettlingExact { passes_left, .. } if passes_left == GLIDE_SETTLE_PASSES - 1));
     // NoProgress terminates cleanly to Idle.
     let _ = step_glide_reveal(&mut state, GlideRevealEvent::NoProgress);

@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use hashbrown::Equivalent;
 use parlance::FontVariation;
+
+use super::ascii_table::AsciiShapeTable;
 
 #[derive(PartialEq, Copy, Clone)]
 pub(crate) struct ShapeDataKey {
@@ -238,5 +241,96 @@ impl<'a> From<ShapePlanKey<'a>> for ShapePlanId {
             features: key.features.to_vec().into(),
             variations: key.variations.map(|v| v.to_vec().into()),
         }
+    }
+}
+
+/// Minimum plain-ASCII runs on a cached `ShapePlan` before building an [`AsciiShapeTable`].
+/// Deferring past initial UI frame launches avoids synchronous OpenType table audits and
+/// single-glyph `harfrust` probes on Frame 0 while keeping hot prose and scroll workloads warm.
+pub(crate) const ASCII_TABLE_WARMUP_RUNS: u8 = 24;
+
+/// Explicit lazy state machine for per-`ShapePlan` ASCII fast-path eligibility
+/// (Rune: `vendor/parley_engine.patch`).
+pub(crate) enum AsciiTableState {
+    /// Plain-ASCII runs seen so far on this `ShapePlan`; wait until
+    /// [`ASCII_TABLE_WARMUP_RUNS`] before building the verified table.
+    Cold(u8),
+    /// Verified table ready for single-pass O(N) shaping.
+    Ready(Box<AsciiShapeTable>),
+    /// Plan uses AAT state machines, `trak`, or unsupported rules; always shape with `harfrust`.
+    Ineligible,
+}
+
+struct AsciiTableEntry {
+    epoch: u64,
+    id: ShapePlanId,
+    state: AsciiTableState,
+}
+
+/// Bounded LRU cache mapping [`ShapePlanId`] to [`AsciiTableState`]
+/// (Rune: `vendor/parley_engine.patch`).
+pub(crate) struct AsciiTableCache {
+    entries: Vec<AsciiTableEntry>,
+    epoch: u64,
+    max_entries: usize,
+}
+
+impl AsciiTableCache {
+    #[inline]
+    pub(crate) const fn new(max_entries: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            epoch: 0,
+            max_entries,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, key: &ShapePlanKey<'_>) -> Option<&mut AsciiTableState> {
+        let idx = self.entries.iter().position(|e| key.equivalent(&e.id))?;
+        self.epoch += 1;
+        let entry = &mut self.entries[idx];
+        entry.epoch = self.epoch;
+        Some(&mut entry.state)
+    }
+
+    pub(crate) fn insert_cold(&mut self, key: ShapePlanKey<'_>) {
+        self.epoch += 1;
+        let epoch = self.epoch;
+        if self.entries.len() < self.max_entries {
+            self.entries.push(AsciiTableEntry {
+                epoch,
+                id: key.into(),
+                state: AsciiTableState::Cold(1),
+            });
+            return;
+        }
+        let lowest = self
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.epoch)
+            .map_or(0, |(i, _)| i);
+        let entry = &mut self.entries[lowest];
+        entry.epoch = epoch;
+        entry.id = key.into();
+        entry.state = AsciiTableState::Cold(1);
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<AsciiTableEntry>()
+            + self
+                .entries
+                .iter()
+                .map(|e| {
+                    e.id.heap_bytes()
+                        + match &e.state {
+                            AsciiTableState::Ready(t) => {
+                                size_of::<AsciiShapeTable>() + t.heap_bytes()
+                            }
+                            AsciiTableState::Cold(_) | AsciiTableState::Ineligible => 0,
+                        }
+                })
+                .sum::<usize>()
     }
 }

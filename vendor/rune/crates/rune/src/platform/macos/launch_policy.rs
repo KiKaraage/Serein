@@ -59,37 +59,55 @@ pub(crate) fn should_parallel_launch_for(
 /// (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE`) synchronously before
 /// `NSApplication.shared`.
 ///
-/// Runs for every bundled `.app` launch that takes foreground activation even when
-/// [`should_parallel_launch`] is `false`: promoting the task role and main-thread QoS on the
-/// main thread makes zero off-thread AppKit or SkyLight calls, keeping `main()`, storage
+/// Runs for every activating non-accessory launch (both bundled `.app` and unbundled binaries)
+/// even when [`should_parallel_launch`] is `false`: promoting the task role and main-thread QoS
+/// on the main thread makes zero off-thread AppKit or SkyLight calls, keeping `main()`, storage
 /// startup, GPU prewarm, and early `NSApplication.shared` off Apple Silicon efficiency cores
 /// (`TASK_DEFAULT_APPLICATION`). `launch::settle` demotes the role back 1 second later if the
 /// app stayed inactive (`open -g`, `open -j`, or focus taken elsewhere).
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(crate) const fn should_promote_foreground(is_bundled: bool, takes_activation: bool) -> bool {
-    is_bundled && takes_activation
+pub(crate) const fn should_promote_foreground(_is_bundled: bool, takes_activation: bool) -> bool {
+    takes_activation
+}
+
+/// Pure policy decision for [`should_init_before_finish_launching`].
+///
+/// - Accessory apps (`accessory == true`) never initialize before `finishLaunching`.
+/// - `after_launch_env` (`RUNE_WINDOW_AFTER_LAUNCH` set) always keeps post-launch init.
+/// - Unbundled executables (`is_bundled == false`) initialize inside
+///   `applicationWillFinishLaunching:` by default (winit promotes the process to
+///   `NSApplicationActivationPolicy::Regular` before dispatching `Init` + `Resumed`, while
+///   activation still waits for `applicationDidFinishLaunching:`), overlapping window creation
+///   and Frame 0 with `-[NSApplication finishLaunching]`.
+/// - Bundled `.app` apps (`is_bundled == true`) keep post-launch `applicationDidFinishLaunching:`
+///   ordering by default so Launch Services and Dock handoff finish on macOS 27 before delegate
+///   hooks (`applicationDockMenu:`, `applicationShouldHandleReopen:`,
+///   `applicationShouldTerminate:`) and the first window initialize; `before_launch_env`
+///   (`RUNE_WINDOW_BEFORE_LAUNCH` set) explicitly opts bundled `.app` launches back into
+///   `applicationWillFinishLaunching:` for benchmarking or bisection.
+pub(crate) const fn should_init_before_finish_launching_for(
+    is_bundled: bool,
+    accessory: bool,
+    after_launch_env: bool,
+    before_launch_env: bool,
+) -> bool {
+    !accessory && !after_launch_env && (!is_bundled || before_launch_env)
 }
 
 /// Whether the macOS event loop should dispatch `NewEvents(Init)` and `Resumed` inside
 /// `applicationWillFinishLaunching:` instead of `applicationDidFinishLaunching:`.
-///
-/// Waiting for `applicationDidFinishLaunching:` is the default so the first window, Metal
-/// surface, Core Animation flush, delegate hooks (`applicationDockMenu:`,
-/// `applicationShouldHandleReopen:`, `applicationShouldTerminate:`), and winit's running
-/// state all begin only after `-[NSApplication finishLaunching]` completes Launch Services and
-/// Dock handoff.
-///
-/// - Accessory apps (`accessory == true`) never initialize before `finishLaunching`.
-/// - `after_launch_env` (`RUNE_WINDOW_AFTER_LAUNCH` set) always keeps post-launch init.
-/// - `before_launch_env` (`RUNE_WINDOW_BEFORE_LAUNCH` set) explicitly opts non-accessory
-///   bundled launches back into `applicationWillFinishLaunching:` init for benchmarking or
-///   bisection.
 pub(crate) fn should_init_before_finish_launching(
     accessory: bool,
     after_launch_env: bool,
     before_launch_env: bool,
 ) -> bool {
-    !accessory && !after_launch_env && before_launch_env
+    let is_bundled = std::env::current_exe().ok().is_some_and(|exe| bundle_of(&exe).is_some());
+    should_init_before_finish_launching_for(
+        is_bundled,
+        accessory,
+        after_launch_env,
+        before_launch_env,
+    )
 }
 
 /// macOS launch-activation settings derived before constructing winit's `EventLoop`.

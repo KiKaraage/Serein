@@ -7,14 +7,14 @@ pub(in crate::runtime) mod resize_proportion;
 mod scroll_ctx;
 mod window;
 
-pub(in crate::runtime::commit) use scroll_ctx::ScrollCtx;
+pub(in crate::runtime) use scroll_ctx::ScrollCtx;
 pub(in crate::runtime) use scroll_ctx::collect_virtual_inputs;
 use scroll_ctx::{AxisScrollCtx, OwnedAxisScrollCtx, WindowedList, windowed_lists};
 
 impl Measurement<'_> {
     /// Finishes all row measurements before scene/growth mutation. Newly measured estimates
     /// above the viewport adjust the scroll offset by exactly the same amount.
-    pub(in crate::runtime) fn measure_virtuals(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>) -> bool {
+    pub(in crate::runtime) fn measure_virtuals_impl(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>) -> bool {
         self.measure_virtuals_matching(nodes, pin_bottom, tx, |_| true)
     }
 
@@ -48,26 +48,21 @@ impl Measurement<'_> {
             let path = path.as_str();
             let Some(v) = self.virtuals.get_mut(path) else { continue };
             if v.is_grid() {
-                let mut row_max: HashMap<usize, f32> = HashMap::default();
-                for n in children(nodes, ci).map(|c| &nodes[c]) {
-                    if let Some(key) = n.key.as_deref() {
-                        if let Some(idx) = v.index_of(key) {
-                            let r = v.row_of_item(idx);
-                            let entry = row_max.entry(r).or_insert(0.0);
-                            *entry = entry.max(n.local.h);
-                            if let Some(undo) = self.splice_undo.as_mut() {
-                                undo.record_no_anchor(path, v, idx, n.scroll_edges.no_anchor);
+                let items = children(nodes, ci).map(|c| {
+                    let n = &nodes[c];
+                    (n.key.as_deref(), n.local.h, n.scroll_edges.no_anchor)
+                });
+                let splice_undo = &mut self.splice_undo;
+                measure_grid_children(v, items, |v, ev| {
+                    if let Some(undo) = splice_undo.as_mut() {
+                        match ev {
+                            GridMeasureUndo::Row(r) => undo.record_measured_row(path, v, r),
+                            GridMeasureUndo::NoAnchor(idx, no_anchor) => {
+                                undo.record_no_anchor(path, v, idx, no_anchor);
                             }
                         }
-                        v.set_no_anchor(key, n.scroll_edges.no_anchor);
                     }
-                }
-                for (r, h) in row_max {
-                    if let Some(undo) = self.splice_undo.as_mut() {
-                        undo.record_measured_row(path, v, r);
-                    }
-                    v.set_row_height(r, h);
-                }
+                });
                 let actual_w = nodes[ci].local.w;
                 let spec = crate::el::virtual_list::VirtualGridSpec {
                     cell_w: v.grid_cell_w,
@@ -85,16 +80,26 @@ impl Measurement<'_> {
                     v.grid_measured_width = None;
                 }
             } else {
+                let mut expected = v.mounted_indices();
+                let mut in_lockstep = true;
                 for n in children(nodes, ci).map(|c| &nodes[c]) {
-                    if let Some(key) = n.key.as_deref() {
-                        if let Some(undo) = self.splice_undo.as_mut()
-                            && let Some(idx) = v.index_of(key)
-                        {
-                            undo.record_measured_row(path, v, v.row_of_item(idx));
+                    let Some(key) = n.key.as_deref() else { continue };
+                    let idx = if in_lockstep
+                        && let Some(cand) = expected.next()
+                        && v.keys.get(cand).is_some_and(|k| k.as_str() == key)
+                    {
+                        Some(cand)
+                    } else {
+                        in_lockstep = false;
+                        v.index_of(key)
+                    };
+                    if let Some(idx) = idx {
+                        if let Some(undo) = self.splice_undo.as_mut() {
+                            undo.record_measured_row(path, v, idx);
                             undo.record_no_anchor(path, v, idx, n.scroll_edges.no_anchor);
                         }
-                        v.set_height(key, if v.horizontal { n.local.w } else { n.local.h });
-                        v.set_no_anchor(key, n.scroll_edges.no_anchor);
+                        v.set_row_height(idx, if v.horizontal { n.local.w } else { n.local.h });
+                        v.set_row_no_anchor(idx, n.scroll_edges.no_anchor);
                     }
                 }
             }
@@ -122,7 +127,7 @@ impl Measurement<'_> {
             let owned = self.scroll_requests.owns(&v.scroll_path);
             let anchor_owned = self.scroll_requests.owns_anchor(&v.scroll_path);
             retry |= resize_proportion::finish_measured(
-                self.resize_proportions, self.scrolls, self.touch_scroll, self.pass.forced(), v,
+                self.resize_proportions, self.scrolls, self.touch_scroll, self.pass, v,
                 resize_proportion::ConfirmInput {
                     committing: self.committing, nodes, list_idx: ci, scroll_idx: si, list_path: path,
                     held, owned, anchor_owned, tx, touch_scroll: *self.touch_scroll,
@@ -136,12 +141,12 @@ impl Measurement<'_> {
     /// `bounds_xy` is the most `el` can be `(wide, tall)` before layout; `scroll`
     /// is the scroll viewport `el` is the content of.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::commit) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
+    pub(in crate::runtime) fn window_tree_impl(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
         self.window_tree_axis(el, parent, index, AxisScrollCtx::from_single(scroll), tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, crate::el::Flow::Ltr);
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::commit) fn window_tree_inner(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
+    pub(in crate::runtime) fn window_tree_inner_impl(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
         self.window_tree_axis(el, parent, index, AxisScrollCtx::from_single(scroll), tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, parent_flow);
     }
 
@@ -204,10 +209,9 @@ impl Measurement<'_> {
                 el.children[i].key.set_text(key);
             }
             if let Some((cols, cell_w)) = w.grid_columns {
-                let tracks = vec![(cell_w, 0.0); cols];
-                el.style.set_grid_columns(&tracks);
-            }
-            if w.horizontal {
+                let v = self.virtuals.get_mut(&path).expect("windowed");
+                v.apply_grid_style(&mut el.style, cols, cell_w, w.pad_start, w.pad_end);
+            } else if w.horizontal {
                 el.style.set_pad_left(w.pad_start);
                 el.style.set_pad_right(w.pad_end);
             } else {
@@ -388,16 +392,13 @@ impl Measurement<'_> {
                 if v.append_only_fast {
                     for i in v.mounted_indices() { v.check_append_row_key(path, i, self.commits, &rows, state); }
                 }
-                let quiet: Vec<bool> = v.mounted_indices().map(|i| v.mounts_quietly(i, self.commits)).collect();
                 let pinned_geom = pinned_header_geom(v);
                 let sticky_headers = v.sticky_headers.clone();
                 let full_rows = v.grid_full_rows.clone();
                 let full_row_w = v.grid_full_row_width();
                 let key_diagnostics = &mut *self.key_diagnostics;
-                let keys = &v.keys;
                 let mut repair_path = String::new();
-                let mut build = |i: usize| {
-                    let key = &keys[i];
+                let mut build = |i: usize, key: &str| {
                     let tag = crate::memo::virtual_row_tag(path, key);
                     let build_row = || crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
                     let mut row = match enclosing_region {
@@ -406,7 +407,7 @@ impl Measurement<'_> {
                     };
                     // Memo rows already carry their key. Keep that allocation when it agrees
                     // with the source; the source still wins over any different builder key.
-                    if row.key.as_deref() != Some(key.as_str()) { row.set_key(key.as_str()); }
+                    if row.key.as_deref() != Some(key) { row.set_key(key); }
                     // The view's key repair ran before these rows existed.
                     if crate::input::key_diagnostics::clean(&row) { return row; }
                     repair_path.clear();
@@ -424,7 +425,7 @@ impl Measurement<'_> {
                     .and_then(|key| v.index_of(key)).filter(|&i| !v.is_mounted(i));
                 let pinned = unmounted_pinned_indices(v);
                 if let Some(i) = focused {
-                    let row = build(i);
+                    let row = build(i, v.keys[i].as_str());
                     collect_virtual_inputs(&row, path, i, inert || disabled, self.virtual_inputs);
                     if pinned.contains(&i) {
                         collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
@@ -432,12 +433,15 @@ impl Measurement<'_> {
                 }
                 for i in pinned {
                     if Some(i) == focused { continue; }
-                    let row = build(i);
+                    let row = build(i, v.keys[i].as_str());
                     collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
                 }
+                let commits = self.commits;
                 let mut row_flags = ElFlags::default();
-                el.children = v.mounted_indices().zip(quiet).map(|(i, quiet)| {
-                    let mut row = build(i);
+                let mounted = v.mounted_indices();
+                el.children = mounted.map(|i| {
+                    let quiet = v.mounts_quietly(i, commits);
+                    let mut row = build(i, v.keys[i].as_str());
                     row_flags.propagate_from(row.flags);
                     let is_sticky = sticky_headers.as_deref().is_some_and(|hs| hs.binary_search(&i).is_ok());
                     let is_full_row = full_rows.as_deref().is_some_and(|fr| fr.binary_search_by_key(&i, |e| e.item).is_ok());
@@ -534,7 +538,7 @@ fn collect_offscreen_pin(
     let before = pins.texts().len();
     selectable::virtual_selection::collect_row_into_pins_with_state(pins, row, path, key, index, list_group, inert, selection_off, state);
     if let Some(fm) = frozen_texts && let Some((texts, _)) = pins.text_buffers() {
-        selectable::freeze::apply_frozen_offscreen(row, path, key, freeze_while_selected, in_secure, fm, &mut texts[before..]);
+        crate::runtime::hooks::apply_frozen_offscreen(row, path, key, freeze_while_selected, in_secure, fm, &mut texts[before..]);
     }
 }
 
@@ -550,9 +554,90 @@ fn node_at(path_ids: &HashMap<types::NodePath, NodeId>, index: &NodeIndex, nodes
     found
 }
 
+#[derive(Clone, Copy)]
+enum GridMeasureUndo {
+    Row(usize),
+    NoAnchor(usize, bool),
+}
+
+/// Measures laid-out grid children in lockstep with `v.mounted_indices()`, folding monotonic
+/// `v.row_of_item(idx)` heights with a scalar accumulator and updating `no_anchor` directly by
+/// index without hashing or allocating a `row_max` map. Falls back to a `HashMap` sweep only if
+/// child order diverges into non-monotonic rows.
+fn measure_grid_children<'a>(
+    v: &mut crate::el::virtual_list::VirtualList,
+    items: impl Iterator<Item = (Option<&'a str>, f32, bool)> + Clone,
+    mut on_undo: impl FnMut(&crate::el::virtual_list::VirtualList, GridMeasureUndo),
+) {
+    let mut expected = v.mounted_indices();
+    let mut in_lockstep = true;
+    let mut cur_row: Option<(usize, f32)> = None;
+    for (key, h, no_anchor) in items.clone() {
+        let Some(key) = key else { continue };
+        let idx = if in_lockstep
+            && let Some(cand) = expected.next()
+            && v.keys.get(cand).is_some_and(|k| k.as_str() == key)
+        {
+            Some(cand)
+        } else {
+            in_lockstep = false;
+            v.index_of(key)
+        };
+        let Some(idx) = idx else { continue };
+        let r = v.row_of_item(idx);
+        match cur_row {
+            Some((cr, ref mut max_h)) if cr == r => {
+                *max_h = max_h.max(h);
+            }
+            Some((cr, max_h)) if r > cr => {
+                on_undo(v, GridMeasureUndo::Row(cr));
+                v.set_row_height(cr, max_h);
+                cur_row = Some((r, 0.0f32.max(h)));
+            }
+            Some(_) => {
+                measure_grid_children_fallback(v, items, on_undo);
+                return;
+            }
+            None => {
+                cur_row = Some((r, 0.0f32.max(h)));
+            }
+        }
+        on_undo(v, GridMeasureUndo::NoAnchor(idx, no_anchor));
+        v.set_row_no_anchor(idx, no_anchor);
+    }
+    if let Some((cr, max_h)) = cur_row {
+        on_undo(v, GridMeasureUndo::Row(cr));
+        v.set_row_height(cr, max_h);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn measure_grid_children_fallback<'a>(
+    v: &mut crate::el::virtual_list::VirtualList,
+    items: impl Iterator<Item = (Option<&'a str>, f32, bool)>,
+    mut on_undo: impl FnMut(&crate::el::virtual_list::VirtualList, GridMeasureUndo),
+) {
+    let mut row_max: HashMap<usize, f32> = HashMap::default();
+    for (key, h, no_anchor) in items {
+        let Some(key) = key else { continue };
+        if let Some(idx) = v.index_of(key) {
+            let r = v.row_of_item(idx);
+            let entry = row_max.entry(r).or_insert(0.0);
+            *entry = entry.max(h);
+            on_undo(v, GridMeasureUndo::NoAnchor(idx, no_anchor));
+            v.set_row_no_anchor(idx, no_anchor);
+        }
+    }
+    for (r, h) in row_max {
+        on_undo(v, GridMeasureUndo::Row(r));
+        v.set_row_height(r, h);
+    }
+}
+
 /// The direct children of `nodes[p]`, in order, found inside its subtree: the nodes after it
 /// whose parent is it or comes after it. A measured tree is in tree order, exits not yet added.
-fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + '_ {
+fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + Clone + '_ {
     let found = (p + 1..nodes.len()).take_while(move |&j| nodes[j].parent() >= Some(p)).filter(move |&j| nodes[j].parent() == Some(p));
     #[cfg(test)]
     assert!(found.clone().eq((0..nodes.len()).filter(|&j| nodes[j].parent() == Some(p))), "node {p}'s children lie outside its subtree");
@@ -561,3 +646,6 @@ fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + '_ {
 
 #[cfg(test)]
 mod axis_scrollport_tests;
+
+#[cfg(test)]
+mod grid_measure_tests;

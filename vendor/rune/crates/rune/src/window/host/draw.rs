@@ -41,10 +41,7 @@ mod quiet_app;
 mod reacquire;
 pub(super) mod settle;
 pub(in crate::window) mod settle_pace;
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
-    allow(unused_imports)
-)]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(in crate::window) use quiet::loop_step;
 #[cfg(test)]
 pub(in crate::window) use frame::macos_live_resize_transaction;
@@ -215,6 +212,8 @@ impl Host {
         self.meter.set_pacing(l.pacing_state(!occluded));
         if occluded {
             self.app.set_live_visible(false);
+            #[cfg(target_os = "macos")]
+            self.shrink_macos_unseen_drawable();
         }
     }
 
@@ -279,6 +278,8 @@ impl Host {
             self.frame_reports.skipped(crate::FrameSkip::Covered);
         }
         crate::haptics::flush_live(self.app.rt_mut(), false);
+        #[cfg(target_os = "macos")]
+        self.shrink_macos_unseen_drawable();
         self.apply_post_frame_cold_trim();
     }
 
@@ -702,21 +703,6 @@ impl WindowFrame<'_> {
     }
 
 
-    #[cfg(target_os = "macos")]
-    fn settle_launch_drawables(&mut self, now: Instant) {
-        let Some(l) = self.host.win.as_mut() else {
-            return;
-        };
-        if self.state.hidden || !l.native.launch_drawables.is_capped() {
-            return;
-        }
-        let Some(steady) = l.native.launch_drawables.settle(self.host.idle, now) else {
-            return;
-        };
-        if steady != l.config.desired_maximum_frame_latency {
-            self.host.apply_frame_latency(steady);
-        }
-    }
 }
 
 /// Pre-acquire readiness decision for a window surface before calling `surface::acquire`.

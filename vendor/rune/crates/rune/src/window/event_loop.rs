@@ -29,9 +29,10 @@ struct LaunchConfig {
     open_inactive: bool,
     single_instance_dbus: bool,
     prewarm: bool,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     opens_at_launch: bool,
     cpu_first: crate::CpuFirst,
+    #[cfg(not(target_arch = "wasm32"))]
+    fonts: &'static [&'static [u8]],
     #[cfg(not(target_arch = "wasm32"))]
     service_messages: Vec<String>,
 }
@@ -48,6 +49,7 @@ impl LaunchConfig {
             prewarm: app.gpu.is_none() && opens_at_launch,
             opens_at_launch,
             cpu_first: app.cpu_first,
+            fonts: app.spec.fonts,
             service_messages: app.collect_service_messages(),
         }
     }
@@ -62,6 +64,8 @@ impl LaunchConfig {
             prewarm: opens_at_launch,
             opens_at_launch,
             cpu_first,
+            #[cfg(not(target_arch = "wasm32"))]
+            fonts: &[],
             #[cfg(not(target_arch = "wasm32"))]
             service_messages: Vec::new(),
         }
@@ -86,7 +90,7 @@ pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptio
     #[cfg(target_os = "android")]
     {
         let inspect = args.inspect_socket.map(|p| p.to_string_lossy().into_owned());
-        drop((options, cpu_first));
+        let _ = (options, cpu_first);
         return crate::platform::android::run_windows(factory, inspect);
     }
     #[cfg(not(target_os = "android"))]
@@ -207,6 +211,20 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     let prewarm = config.prewarm;
     if prewarm {
         crate::render::prewarm_gpu_for(config.cpu_first);
+    }
+    // Warm the app's custom font collection (or the shared default Inter collection when
+    // `AppSpec::fonts` is empty) in parallel with `EventLoop::build()` so the first window's
+    // `TextSystem::for_window` hits an already-initialized `OnceLock` without parsing unused
+    // bundled default fonts.
+    if config.opens_at_launch {
+        let fonts = config.fonts;
+        static FONT_PREWARM: std::sync::Once = std::sync::Once::new();
+        FONT_PREWARM.call_once(|| {
+            std::thread::Builder::new()
+                .name("rune-font-prewarm".into())
+                .spawn(move || rune_text::fonts::face_weights::warm_fonts(fonts))
+                .ok();
+        });
     }
     #[allow(unused_mut)]
     let mut builder = EventLoop::<WakeEvent>::with_user_event();

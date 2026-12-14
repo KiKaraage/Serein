@@ -1,6 +1,6 @@
 //! Access to packed node state, cold metadata, and the placeholder used during commit reuse.
 
-use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodePath, NodeTables, RowLayout, Visual};
+use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodeKey, NodePath, NodeTables, RowLayout, Visual};
 
 impl Node {
     #[inline]
@@ -228,6 +228,8 @@ impl Node {
     #[inline(always)] pub(in crate::runtime) fn clear_commit_marks(&mut self) { self.flags.clear_commit_marks(); }
     #[inline(always)] pub(in crate::runtime) const fn freeze_while_selected(&self) -> bool { self.flags.has(NodeFlags::FREEZE_WHILE_SELECTED) }
     #[inline(always)] pub(in crate::runtime) const fn in_secure(&self) -> bool { self.flags.has(NodeFlags::IN_SECURE) }
+    #[inline(always)] pub(in crate::runtime) const fn deferred_offscreen(&self) -> bool { self.flags.has(NodeFlags::DEFERRED_OFFSCREEN) }
+    #[inline(always)] pub(in crate::runtime) fn set_deferred_offscreen(&mut self, on: bool) { self.flags.set(NodeFlags::DEFERRED_OFFSCREEN, on); }
 
     /// Whether this node is exempt from system Smart Invert ([`Cx::invert_colors`](crate::Cx::invert_colors)):
     /// an explicit [`El::ignores_invert_colors`](crate::El::ignores_invert_colors) wins, else
@@ -250,14 +252,14 @@ impl Node {
         Node {
             id: old.id,
             path: NodePath::empty(),
-            key: None,
+            key: NodeKey::NONE,
             handlers: Default::default(),
             cold: NodeColdSlot::NONE,
             vis: Visual::default(),
             target: old.target,
             local: old.local,
             taffy: old.taffy,
-            epoch: 0,
+            epoch: old.epoch,
             flags: NodeFlags::moved_stub(old.flags),
             parent_idx: old.parent_idx,
             role_tag: crate::el::RoleTag::GROUP,

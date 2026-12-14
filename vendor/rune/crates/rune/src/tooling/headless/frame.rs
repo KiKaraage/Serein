@@ -223,12 +223,37 @@ impl HeadlessGpu {
                 (gpu, renderer)
             }
             None => {
-                let (gpu, renderer) = Gpu::for_headless_setup_with_policy(features, allow_software_gl, |gpu| {
-                    Renderer::try_new_classified(&gpu.device, target_format)
-                        .map_err(crate::render::SurfaceSetupError::from_shader)
-                })
-                .map_err(classify_headless_gpu_setup_error)?;
-                (Arc::new(gpu), renderer)
+                #[cfg(not(target_arch = "wasm32"))]
+                let prewarmed = if args.first_pixels {
+                    crate::render::warmup::take_prewarmed_gpu().and_then(|(gpu, mut renderer)| {
+                        if gpu.is_lost() || !gpu.device.features().contains(features) {
+                            return None;
+                        }
+                        if !allow_software_gl
+                            && gpu.backend() == wgpu::Backend::Gl
+                            && crate::gpu::pick::is_software_info(&gpu.adapter.get_info())
+                        {
+                            return None;
+                        }
+                        renderer.try_set_format(&gpu.device, target_format).ok()?;
+                        Some((Arc::new(gpu), renderer))
+                    })
+                } else {
+                    None
+                };
+                #[cfg(target_arch = "wasm32")]
+                let prewarmed: Option<(Arc<Gpu>, Renderer)> = None;
+                match prewarmed {
+                    Some(pair) => pair,
+                    None => {
+                        let (gpu, renderer) = Gpu::for_headless_setup_with_policy(features, allow_software_gl, |gpu| {
+                            Renderer::try_new_classified(&gpu.device, target_format)
+                                .map_err(crate::render::SurfaceSetupError::from_shader)
+                        })
+                        .map_err(classify_headless_gpu_setup_error)?;
+                        (Arc::new(gpu), renderer)
+                    }
+                }
             }
         };
         renderer.attach_gpu(&gpu);
@@ -318,6 +343,7 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) gpu_only_frames: usize,
     pub(super) reports: crate::frame::encoded::FrameReports,
     pub(super) trace: Option<Box<Trace>>,
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     pub(super) gate: Option<Box<crate::motion_gate::Sampler>>,
     pub(super) frame_anim: Option<crate::window::frame::FrameAnim>,
     pub(super) idle: bool,
@@ -388,13 +414,14 @@ impl HeadlessLoop<'_> {
         if self.gpu.is_some() || self.cpu.is_some() {
             return Ok(());
         }
-        let cpu_eligible = headless_cpu_eligible(
-            self.has_comp,
-            false,
-            false,
-            self.args.cpu_boot.is_some(),
-            false,
-        );
+        let cpu_eligible = cfg!(feature = "cpu-boot")
+            && headless_cpu_eligible(
+                self.has_comp,
+                false,
+                false,
+                self.args.cpu_boot.is_some(),
+                false,
+            );
         if cpu_eligible && self.cpu_first == crate::CpuFirst::Only {
             let t0 = crate::time::now();
             let (cpu, (wp, hp)) = HeadlessCpu::try_new(self.size, self.scale, self.args)?;

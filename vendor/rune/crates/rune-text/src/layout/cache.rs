@@ -1,15 +1,16 @@
 //! The shaped-layout caches' eviction: what stale text stays shaped between commits.
 
+mod fast;
+mod grid;
 mod maintenance;
 mod pool;
 mod tracker;
+pub(crate) use fast::{KeyMap, L1Cache, ShapeIndex};
+pub(crate) use grid::GridLayoutCache;
 use pool::LayoutPool;
-pub(crate) use tracker::{CacheValue, LayoutTracker, layout_heap_bytes};
+pub(crate) use tracker::{CacheValue, LayoutTracker, LayoutTrackerHandle, layout_heap_bytes};
 
-use std::cell::RefCell;
 use std::rc::Rc;
-
-use rune_core::HashMap;
 
 use crate::{Ink, Layout};
 
@@ -45,23 +46,37 @@ pub(super) const SHAPES_RETAIN_DEBT: usize = 64;
 /// Shaped text by hash, tracking the running sum of [`Entry::cost`] across every mutation so
 /// [`evict_to`] can skip scanning buckets while the whole cache fits inside its byte budget.
 pub(crate) struct Cache<T> {
-    map: HashMap<u64, Entry<T>>,
+    map: KeyMap<Entry<T>>,
     bytes: u64,
     direct_bytes: u64,
     gauge: procwatch::Lease,
-    tracker: Rc<RefCell<LayoutTracker>>,
+    tracker: LayoutTrackerHandle,
     hints: Option<Box<LayoutHints>>,
     recycle: Option<Box<LayoutPool>>,
     ghost: Option<Box<evict::ShapeGhostRing>>,
+    l1: Option<Box<L1Cache>>,
+    l1_len: usize,
+    has_probationary: bool,
+    used_gen: u32,
+    used_gen_bytes: u64,
+    oldest_prob_gen: u32,
+    prob_bytes: u64,
 }
 
 impl<T> Cache<T> {
-    pub(crate) fn with_tracker(tracker: Rc<RefCell<LayoutTracker>>) -> Self {
+    pub(crate) fn with_tracker(tracker: LayoutTrackerHandle) -> Self {
         Self {
             hints: None,
             recycle: None,
             ghost: None,
-            map: HashMap::default(),
+            l1: None,
+            l1_len: 0,
+            has_probationary: false,
+            used_gen: 0,
+            used_gen_bytes: 0,
+            oldest_prob_gen: 0,
+            prob_bytes: 0,
+            map: KeyMap::default(),
             bytes: 0,
             direct_bytes: 0,
             gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
@@ -93,107 +108,6 @@ pub(crate) fn hashbrown_map_bytes(cap: usize, entry_size: usize) -> usize {
         .saturating_add(16)
 }
 
-/// `shape_key -> layout_key` index for width-only re-breaks, attributing its hashbrown bucket
-/// capacity to `rune.text.caches` (`CACHES_GAUGE`).
-#[derive(Default)]
-pub(crate) struct ShapeIndex {
-    map: HashMap<u64, u64>,
-    lease: CacheLease,
-    evict_debt: usize,
-}
-
-pub(crate) struct ShapeEntry<'a> {
-    index: &'a mut ShapeIndex,
-    key: u64,
-}
-
-impl ShapeEntry<'_> {
-    #[inline]
-    pub(crate) fn or_insert(self, default: u64) {
-        let prev_cap = self.index.map.capacity();
-        self.index.map.entry(self.key).or_insert(default);
-        if self.index.map.capacity() != prev_cap {
-            self.index.sync_gauge();
-        }
-    }
-}
-
-impl ShapeIndex {
-    #[inline]
-    pub(crate) fn map_bytes(&self) -> usize {
-        hashbrown_map_bytes(self.map.capacity(), std::mem::size_of::<(u64, u64)>())
-    }
-
-    #[inline]
-    pub(crate) fn sync_gauge(&mut self) {
-        self.lease.set(self.map_bytes());
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn gauge_bytes(&self) -> usize {
-        self.lease.bytes()
-    }
-
-    #[inline]
-    pub(crate) fn entry(&mut self, key: u64) -> ShapeEntry<'_> {
-        ShapeEntry { index: self, key }
-    }
-
-    #[inline]
-    pub(crate) fn insert(&mut self, k: u64, v: u64) -> Option<u64> {
-        let prev_cap = self.map.capacity();
-        let prev = self.map.insert(k, v);
-        if self.map.capacity() != prev_cap {
-            self.sync_gauge();
-        }
-        prev
-    }
-
-    #[inline]
-    pub(crate) fn remove(&mut self, k: &u64) -> Option<u64> {
-        self.map.remove(k)
-    }
-
-    #[inline]
-    pub(super) fn note_evicted(&mut self, shape: u64, key: u64) {
-        if self.map.get(&shape) == Some(&key) {
-            self.map.remove(&shape);
-        }
-        self.evict_debt = self.evict_debt.saturating_add(1);
-    }
-
-    #[inline]
-    pub(super) fn evict_debt(&self) -> usize {
-        self.evict_debt
-    }
-
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.map.clear();
-        self.evict_debt = 0;
-        self.sync_gauge();
-    }
-
-    #[inline]
-    pub(crate) fn shrink_to_floor(&mut self, floor: usize) {
-        let cap = self.map.len().saturating_mul(2).max(floor);
-        if self.map.capacity() > cap {
-            self.map.shrink_to(cap);
-            self.sync_gauge();
-        }
-    }
-}
-
-impl std::ops::Deref for ShapeIndex {
-    type Target = HashMap<u64, u64>;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.map
-    }
-}
-
 impl<T> Cache<T> {
     /// Hashbrown physical bucket + control-byte + group-padding overhead of `self.map`.
     #[inline]
@@ -215,9 +129,24 @@ impl<T> Cache<T> {
 
     #[inline]
     fn sync_gauge(&mut self) {
-        self.gauge.set(
-            (self.direct_bytes.min(usize::MAX as u64) as usize).saturating_add(self.map_bytes()),
-        );
+        if self.l1_len != self.map.len() {
+            self.l1_len = self.map.len();
+            if let Some(l1) = self.l1.as_deref_mut() {
+                l1.invalidate_all();
+            }
+        }
+        if procwatch::gauges_enabled() {
+            self.gauge.set(
+                (self.direct_bytes.min(usize::MAX as u64) as usize)
+                    .saturating_add(self.map_bytes()),
+            );
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_l1(&mut self) {
+        self.l1 = None;
+        self.l1_len = self.map.len();
     }
 
     #[inline]
@@ -230,13 +159,13 @@ impl<T> Cache<T> {
     pub(crate) fn gauge_bytes(&self) -> usize {
         self.gauge
             .bytes()
-            .saturating_add(self.tracker.borrow().active_gauge_bytes())
+            .saturating_add(self.tracker.with_or_default(LayoutTracker::active_gauge_bytes))
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn tracked_active_bytes(&self) -> usize {
-        self.tracker.borrow().active_gauge_bytes()
+        self.tracker.with_or_default(LayoutTracker::active_gauge_bytes)
     }
 
     #[inline]
@@ -268,26 +197,26 @@ impl<T> Cache<T> {
     #[cfg(test)]
     #[inline]
     pub(crate) fn detached_bytes(&self) -> usize {
-        self.tracker.borrow().detached_bytes()
+        self.tracker.with_or_default(LayoutTracker::detached_bytes)
     }
 
     /// Prunes evicted `Weak` layout handles whose last external `Rc` has dropped, releasing their
     /// `LAYOUTS_GAUGE` bytes promptly.
     #[inline]
     pub(crate) fn prune_detached(&mut self) {
-        self.tracker.borrow_mut().prune_detached();
+        self.tracker.with_mut(LayoutTracker::prune_detached);
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn detached_count(&self) -> usize {
-        self.tracker.borrow().detached_len()
+        self.tracker.with_or_default(LayoutTracker::detached_len)
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn detached_gauge_bytes(&self) -> usize {
-        self.tracker.borrow().detached_gauge_bytes()
+        self.tracker.with_or_default(LayoutTracker::detached_gauge_bytes)
     }
 
     #[inline]
@@ -338,11 +267,18 @@ pub(super) fn take_layout_cx_resets() -> usize {
 fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
     #[cfg(test)]
     SHAPES_RETAINS.with(|c| c.set(c.get() + 1));
+    if shapes.is_exact(layouts.len()) {
+        debug_assert!(shapes.map.values().all(|key| layouts.contains_key(key)));
+        shapes.evict_debt = 0;
+        shapes.sync_gauge();
+        return;
+    }
     let before = shapes.map.len();
+    let untracked = shapes.untracked;
     shapes.map.retain(|_, key| layouts.contains_key(key));
     // Repoint any evicted `shapes[shape]` to a surviving layout (preferring definite over repeat probe),
     // including entries already removed in O(1) via `ShapeIndex::note_evicted` (`evict_debt > 0`).
-    if (shapes.map.len() < before || shapes.evict_debt > 0) && layouts.len() > 0 {
+    if (untracked || shapes.map.len() < before || shapes.evict_debt > 0) && layouts.len() > 0 {
         for (&key, entry) in layouts.iter() {
             match shapes.map.entry(entry.shape) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -359,12 +295,17 @@ fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
         }
     }
     shapes.evict_debt = 0;
+    shapes.untracked = false;
     shapes.sync_gauge();
 }
 
-/// Keys only: the previous width can be reused once its node lets go.
+/// Keys only: the previous widths can be reused once their nodes let go.
 /// Eviction and ownership stay with the ordinary cache.
-const ALTERNATES: usize = 2048;
+/// Organized as 64 sets × 32 ways (2,048 entries, 32 KiB) so multi-width flex/grid passes on the
+/// same `shape_key` retain up to 32 alternate widths without direct-mapped thrashing.
+const ALTERNATE_SETS: usize = 64;
+const ALTERNATE_WAYS: usize = 32;
+const ALTERNATES: usize = ALTERNATE_SETS * ALTERNATE_WAYS;
 const INTRINSICS: usize = 1024;
 const PROBE_BYTES: usize = 128 << 10;
 
@@ -376,12 +317,24 @@ struct Intrinsic {
     cost: usize,
 }
 
-#[derive(Default)]
 struct LayoutHints {
     alternate: Box<[(u64, u64)]>,
+    alt_cursor: [u8; ALTERNATE_SETS],
     intrinsic: Box<[Intrinsic]>,
     probe_bytes: usize,
     lease: CacheLease,
+}
+
+impl Default for LayoutHints {
+    fn default() -> Self {
+        Self {
+            alternate: Box::default(),
+            alt_cursor: [0; ALTERNATE_SETS],
+            intrinsic: Box::default(),
+            probe_bytes: 0,
+            lease: CacheLease::default(),
+        }
+    }
 }
 
 impl LayoutHints {
@@ -396,6 +349,40 @@ impl LayoutHints {
 }
 
 impl Cache<Rc<Layout<Ink>>> {
+    /// Warm-path layout lookup fronted by a 64-slot direct-mapped L1 hit table (`Weak`-backed so
+    /// `Rc::strong_count` stays exact). On an L1 hit at the same commit generation `g`, skips the
+    /// `KeyMap` probe completely; on an L1 miss, probes `self.map`, touches `g`, and populates L1.
+    #[inline(always)]
+    pub(crate) fn get_hit_rc(&mut self, key: u64, g: u32) -> Option<Rc<Layout<Ink>>> {
+        if let Some(l1) = self.l1.as_deref()
+            && let Some(rc) = l1.get(key, g)
+        {
+            return Some(rc);
+        }
+        self.get_hit_rc_slow(key, g)
+    }
+
+    #[inline]
+    fn get_hit_rc_slow(&mut self, key: u64, g: u32) -> Option<Rc<Layout<Ink>>> {
+        let entry = self.map.get_mut(&key)?;
+        let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
+        entry.touch(g);
+        let rc = entry.value.clone();
+        if was_used != g {
+            self.note_used_touch(g, cost, was_promoted);
+        }
+        self.l1.get_or_insert_with(L1Cache::new).put(key, g, &rc);
+        self.l1_len = self.map.len();
+        Some(rc)
+    }
+
+    /// Primes the 64-slot direct-mapped L1 table for a freshly inserted layout at commit `g`.
+    #[inline]
+    pub(crate) fn prime_l1(&mut self, key: u64, g: u32, rc: &Rc<Layout<Ink>>) {
+        self.l1.get_or_insert_with(L1Cache::new).put(key, g, rc);
+        self.l1_len = self.map.len();
+    }
+
     fn clear_hints(&mut self) {
         self.hints = None;
         self.ghost = None;
@@ -415,12 +402,12 @@ impl Cache<Rc<Layout<Ink>>> {
         self.recycle.as_ref().map_or(0, |p| p.gauge_bytes())
     }
 
-    pub(super) fn take_recycled(&mut self, text_len: usize) -> (Layout<Ink>, usize) {
+    pub(super) fn take_recycled(&mut self, text_len: usize) -> (Rc<Layout<Ink>>, usize) {
         let want = estimate_layout_bytes(text_len);
         self.recycle
             .as_mut()
             .and_then(|p| p.take(want))
-            .unwrap_or_else(|| (Layout::default(), 0))
+            .unwrap_or_else(|| (Rc::new(Layout::default()), 0))
     }
 
     #[cfg(test)]
@@ -434,21 +421,39 @@ impl Cache<Rc<Layout<Ink>>> {
             hints.alternate = vec![(0, 0); ALTERNATES].into_boxed_slice();
             hints.sync();
         }
-        hints.alternate[shape as usize % ALTERNATES] = (shape, key);
+        let set = (shape as usize) & (ALTERNATE_SETS - 1);
+        let base = set * ALTERNATE_WAYS;
+        let ways = &mut hints.alternate[base..base + ALTERNATE_WAYS];
+        if ways.contains(&(shape, key)) {
+            return;
+        }
+        let cursor = &mut hints.alt_cursor[set];
+        let way = (*cursor as usize) & (ALTERNATE_WAYS - 1);
+        ways[way] = (shape, key);
+        *cursor = cursor.wrapping_add(1) & ((ALTERNATE_WAYS - 1) as u8);
     }
 
     pub(super) fn spare_width(&self, shape: u64, g: u32) -> Option<u64> {
-        let &(tag, key) = self
-            .hints
-            .as_ref()?
-            .alternate
-            .get(shape as usize % ALTERNATES)?;
-        if tag != shape {
-            return None;
+        let hints = self.hints.as_ref()?;
+        let set = (shape as usize) & (ALTERNATE_SETS - 1);
+        let base = set * ALTERNATE_WAYS;
+        let ways = hints.alternate.get(base..base + ALTERNATE_WAYS)?;
+        let start = (hints.alt_cursor[set] as usize) & (ALTERNATE_WAYS - 1);
+        let (before, from_start) = ways.split_at(start);
+        for &(tag, key) in from_start.iter().chain(before.iter()) {
+            if tag != shape {
+                continue;
+            }
+            if let Some(e) = self.get(&key)
+                && e.shape == shape
+                && e.used != g
+                && !e.is_repeat_probe()
+                && Rc::strong_count(&e.value) == 1
+            {
+                return Some(key);
+            }
         }
-        let e = self.get(&key)?;
-        (e.shape == shape && e.used != g && !e.is_repeat_probe() && Rc::strong_count(&e.value) == 1)
-            .then_some(key)
+        None
     }
 
     pub(super) fn intrinsic_widths(&self, key: u64) -> Option<(f32, f32)> {
@@ -673,9 +678,10 @@ impl<T> Entry<T> {
 impl Entry<Rc<Layout<Ink>>> {
     /// True when this cached layout can be removed and re-broken in place for commit `g` at
     /// `max_width`: never if another caller holds a clone or if it is a retained repeat probe;
-    /// in the same commit only when a min- or max-content probe becomes a definite width;
-    /// across commits whenever the new request is definite (or the old entry was unconstrained),
-    /// keeping a prior-commit definite layout intact when a repeat `MaxContent` probe arrives.
+    /// in the same commit when a min- or max-content probe becomes a definite width or a
+    /// min-content probe advances to a max-content probe; across commits whenever the new request
+    /// is definite (or the old entry was unconstrained), keeping a prior-commit definite layout
+    /// intact when a repeat `MaxContent` probe arrives.
     #[inline]
     pub(crate) fn can_rebreak_in_place(
         &self,
@@ -687,14 +693,18 @@ impl Entry<Rc<Layout<Ink>>> {
             return false;
         }
         if self.used == g {
-            max_width.is_some() && (self.is_unconstrained() || min_probe())
+            if max_width.is_some() {
+                self.is_unconstrained() || min_probe()
+            } else {
+                min_probe()
+            }
         } else {
             max_width.is_some() || self.is_unconstrained()
         }
     }
 
     /// Builds the replacement cache entry after re-breaking, preserving `moved_prepared` when
-    /// moved in place and marking recreated unconstrained probes with `REPEAT_PROBE_BIT`.
+    /// moved in place and marking retained repeat unconstrained probes with `REPEAT_PROBE_BIT`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn rebroken(
@@ -707,6 +717,7 @@ impl Entry<Rc<Layout<Ink>>> {
         moved_prepared: u32,
         promoted: bool,
         min_cost: usize,
+        repeat_probe: bool,
     ) -> Self {
         let mut entry = Entry::new(value, used, text_len, shape)
             .with_min_cost(min_cost)
@@ -716,7 +727,7 @@ impl Entry<Rc<Layout<Ink>>> {
         if moved_prepared != 0 {
             entry.set_prepared_pass(moved_prepared);
         }
-        if max_width.is_none() {
+        if repeat_probe {
             entry.set_repeat_probe();
         }
         entry
@@ -779,3 +790,7 @@ mod tests;
 #[cfg(test)]
 #[path = "cache/shape_fallback_tests.rs"]
 mod shape_fallback_tests;
+
+#[cfg(test)]
+#[path = "cache_ring_tests.rs"]
+mod ring_tests;

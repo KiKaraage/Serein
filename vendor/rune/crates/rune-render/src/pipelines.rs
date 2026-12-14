@@ -4,7 +4,7 @@
 pub mod cache;
 pub(crate) mod descriptors;
 pub mod fullscreen;
-#[cfg(any(target_os = "android", target_os = "linux", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 pub mod vulkan_cache;
 
 use super::{
@@ -183,8 +183,13 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let pipeline_cache = cache::for_device(device).map(|c| std::sync::Arc::downgrade(&c));
         cache::flush_pipeline_cache_async(device);
+        // Linux/glibc trims arena fragmentation once after startup Vulkan shader compilation;
+        // macOS skips this pre-Frame-1 hook so startup never spawns a relief pass before Frame 1 /
+        // Frame 2 pipelines and archive release complete (idle rest at `REST_AFTER` runs relief).
         #[cfg(not(target_arch = "wasm32"))]
-        crate::host::maybe_trim_heap_post_compile();
+        if !cfg!(target_os = "macos") {
+            crate::host::maybe_trim_heap_post_compile();
+        }
         let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_PAGE0_START_ROWS));
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
         let adapter_info = device.adapter_info();
@@ -544,7 +549,11 @@ impl Renderer {
                 self.pinned_building.cancel_active();
                 self.pinned = Some(self.pinned_extra.swap_remove(i).1);
             }
-            None => self.start_pinned(device),
+            None if self.first_frame_submitted() => self.start_pinned(device),
+            None => {
+                self.pinned = None;
+                self.pinned_building.cancel_active();
+            }
         }
         self.srgb_blend = default_srgb_blend(format);
         #[cfg(feature = "media")]

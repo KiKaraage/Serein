@@ -184,7 +184,7 @@ impl RuntimeCore {
         let Some(header) = self.motion.fold_headers.get(&row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.hold.as_ref().is_some_and(|h| h.path == *header)) {
             if let Some(h) = &mut k.hold {
-                h.just_finished_shut = true;
+                h.just_finished_shut_frames = 2;
             }
         }
     }
@@ -207,7 +207,7 @@ impl RuntimeCore {
             if h.just_finished_give || self.fold_header_giving(&h.path) {
                 return Some(st.laid().unwrap_or(st.max));
             }
-            if !(h.just_finished_shut || self.fold_header_shut(&h.path)) {
+            if !(h.just_finished_shut_frames > 0 || self.fold_header_shut(&h.path)) {
                 continue;
             }
             let Some(hi) = self.live_index(&h.path) else { continue };
@@ -227,6 +227,26 @@ impl RuntimeCore {
             }
         }
         None
+    }
+
+    /// Whether the shutting fold row for `header_path` or any ancestor up to (excluding)
+    /// `viewport_path` still has an active `prop::FRAME` or `prop::OFFSET` track.
+    #[inline]
+    pub(in crate::runtime) fn fold_hold_spine_moving(
+        &self,
+        header_path: &str,
+        viewport_path: &str,
+    ) -> bool {
+        let Some(hi) = self.live_index(header_path) else { return false };
+        let Some(vi) = self.live_index(viewport_path) else { return false };
+        let Some(fi) = self.fold_row_for_header(header_path, hi, vi) else { return false };
+        let store = self.scene.store();
+        std::iter::successors(Some(fi), |&a| self.tree.nodes[a].parent())
+            .take_while(|&a| a != vi)
+            .any(|a| {
+                let id = self.tree.nodes[a].id;
+                store.is_moving(id, prop::FRAME) || store.is_moving(id, prop::OFFSET)
+            })
     }
 
     fn fold_row_for_header(&self, header_path: &str, hi: usize, viewport: usize) -> Option<usize> {

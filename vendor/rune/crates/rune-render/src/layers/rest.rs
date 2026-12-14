@@ -1,6 +1,7 @@
 //! Layer pool memory reporting, rest/trim reclamation, backdrop sizing, and cache stats.
 
 mod hazards;
+mod purge;
 mod residency;
 mod spare;
 
@@ -496,11 +497,16 @@ impl Renderer {
             self.layers.drop_shadow.release_targets();
             self.layers.blur_atlas.release_targets();
             self.layers.release_blur_pool();
-            if rune_image::gpu_budget_active() {
+            if images.is_gpu_budget_active() {
                 let _ = self.reset_drawn_frame_buffers_for_give_back();
                 self.prune_images(images);
             } else {
                 self.clear_images();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let empty = std::collections::HashSet::new();
+                    let _ = crate::upload::worker::evict_stale_for_device(self.device_key.as_u64(), &empty, rune_core::time::now(), crate::upload::worker::REST_EVICT_STALE_AGE);
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             self.cancel_lcd_build();
@@ -508,6 +514,11 @@ impl Renderer {
             self.uploads.give_back_instances();
         } else {
             self.prune_images(images);
+            #[cfg(not(target_arch = "wasm32"))]
+            if !images.is_gpu_budget_active() {
+                let keep = images.active_gpu_slot_ptrs();
+                let _ = crate::upload::worker::evict_stale_for_device(self.device_key.as_u64(), &keep, rune_core::time::now(), crate::upload::worker::REST_EVICT_STALE_AGE);
+            }
             self.uploads.shrink_idle();
             self.layers.blur_atlas.scratch.clear_and_shrink();
             #[cfg(not(target_arch = "wasm32"))]
@@ -603,7 +614,7 @@ impl Renderer {
     /// at idle rest (`give_back`) or park (`clear_for_park`), never during active `trim_unused`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn release_pipeline_cache(&mut self) {
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.release_disk_cache();
         }
@@ -611,6 +622,7 @@ impl Renderer {
         if let Some(device) = self.live_device_for_trim() {
             rune_gpu::metal::drop_builtin_shader_library(&device);
         }
+        self.trim_metal_spares_at_rest();
     }
 
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
@@ -650,6 +662,7 @@ impl Renderer {
         }
         let now = rune_core::time::now();
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
+        self.trim_damage_active_at(now);
         if !self.trim_unfocused_resources(now) {
             self.layers.trim_spare_aged(
                 stamp,
@@ -659,6 +672,10 @@ impl Renderer {
             );
         }
         self.prune_images(images);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !images.is_gpu_budget_active() && !self.uploads.block_images.standalone_textures.is_empty() {
+            crate::upload::worker::touch_active_for_device(self.device_key.as_u64(), &images.active_gpu_slot_ptrs(), now);
+        }
         self.trim_layer_slabs();
         self.layers.forget_descriptors();
         if !self.backdrop_used {
@@ -698,6 +715,7 @@ impl Renderer {
         self.reap_lcd_workers();
         #[cfg(not(target_arch = "wasm32"))]
         self.reap_compact_glyph_workers();
+        self.trim_metal_spares_at_rest();
         self.sync_layers_and_staging_gauges();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();

@@ -233,9 +233,29 @@ pub(crate) struct LayoutTracker {
     detached_gauge: procwatch::Lease,
 }
 
+/// Shared handle to a [`LayoutTracker`], or an inert allocation-free empty sentinel for
+/// [`crate::TextSystem::empty`].
+#[derive(Clone)]
+pub(crate) struct LayoutTrackerHandle(pub(super) Option<Rc<RefCell<LayoutTracker>>>);
+
+impl LayoutTrackerHandle {
+    #[inline]
+    pub(crate) fn with_mut(&self, f: impl FnOnce(&mut LayoutTracker)) {
+        if let Some(rc) = &self.0 {
+            f(&mut rc.borrow_mut());
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn with_or_default<R: Default>(&self, f: impl FnOnce(&LayoutTracker) -> R) -> R {
+        self.0.as_ref().map_or_else(R::default, |rc| f(&rc.borrow()))
+    }
+}
+
 impl LayoutTracker {
-    pub(crate) fn shared() -> Rc<RefCell<Self>> {
-        Rc::new(RefCell::new(Self {
+    pub(crate) fn shared() -> LayoutTrackerHandle {
+        LayoutTrackerHandle(Some(Rc::new(RefCell::new(Self {
             active: HashMap::default(),
             active_bytes: 0,
             active_gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
@@ -243,7 +263,13 @@ impl LayoutTracker {
             detached_bytes: 0,
             next_prune_at: DETACHED_PRUNE_FLOOR,
             detached_gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
-        }))
+        }))))
+    }
+
+    /// Inert allocation-free tracker sentinel for [`crate::TextSystem::empty`].
+    #[inline]
+    pub(crate) const fn empty() -> LayoutTrackerHandle {
+        LayoutTrackerHandle(None)
     }
 
     #[inline]
@@ -261,7 +287,7 @@ impl LayoutTracker {
     /// Charges `addr` once across all caches sharing this tracker, moving it out of `detached` if
     /// it was previously evicted while externally pinned.
     pub(super) fn acquire_ptr(&mut self, addr: usize, cost: u32) {
-        if cost == 0 {
+        if !procwatch::gauges_enabled() || cost == 0 {
             return;
         }
         if let Some(prev_detached) = self.detached.remove(&addr) {
@@ -293,6 +319,9 @@ impl LayoutTracker {
     /// active gauge charge and, if `detach()` yields a live weak handle, transfer once into
     /// `detached`.
     pub(super) fn release_ptr(&mut self, addr: usize, detach: impl FnOnce() -> Option<DetachedWeak>) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
         let cost = match self.active.entry(addr) {
             std::collections::hash_map::Entry::Occupied(mut occ) => {
                 let e = occ.get_mut();
@@ -331,7 +360,7 @@ impl LayoutTracker {
     }
 
     pub(crate) fn prune_detached(&mut self) {
-        if self.detached.is_empty() {
+        if !procwatch::gauges_enabled() || self.detached.is_empty() {
             return;
         }
         let bytes = &mut self.detached_bytes;
@@ -475,14 +504,7 @@ impl CacheValue for Rc<ParagraphLayout> {
         tracker.release_ptr(Rc::as_ptr(self).addr(), || {
             para_pinned.then(|| DetachedWeak::Paragraph(Rc::downgrade(self)))
         });
-        for p in &self.paragraphs {
-            if p.is_shaped() {
-                let line_pinned = para_pinned || Rc::strong_count(&p.layout) > 1;
-                tracker.release_ptr(Rc::as_ptr(&p.layout).addr(), || {
-                    line_pinned.then(|| DetachedWeak::Layout(Rc::downgrade(&p.layout)))
-                });
-            }
-        }
+        release_paragraph_layouts(self, tracker, para_pinned);
     }
 }
 
@@ -544,18 +566,28 @@ impl<T: CacheValue> Cache<T> {
         {
             v.prepared |= PROMOTED_BIT;
         }
-        let added = v.cost as u64;
-        let added_direct = v.value.direct_gauge_bytes(v.cost) as u64;
-        {
-            let mut tr = self.tracker.borrow_mut();
-            v.value.tracker_acquire(&mut tr, v.cost);
+        let (v_used, v_cost, v_promoted) = (v.used, v.cost, v.is_promoted());
+        let added = v_cost as u64;
+        let added_direct = v.value.direct_gauge_bytes(v_cost) as u64;
+        if procwatch::gauges_enabled() {
+            self.tracker.with_mut(|tr| v.value.tracker_acquire(tr, v_cost));
         }
         let prev = self.map.insert(k, v);
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.evict_slot(k);
+        }
+        self.l1_len = self.map.len();
         if let Some(old) = &prev {
+            self.note_removed_entry(old.used, old.cost, old.is_promoted());
             self.bytes -= old.cost as u64;
             self.direct_bytes -= old.value.direct_gauge_bytes(old.cost) as u64;
-            let mut tr = self.tracker.borrow_mut();
-            old.value.tracker_release(&mut tr);
+            if procwatch::gauges_enabled() {
+                self.tracker.with_mut(|tr| old.value.tracker_release(tr));
+            }
+        }
+        self.note_used_after_insert(v_used, v_cost);
+        if !v_promoted {
+            self.note_prob_entry(v_used, v_cost);
         }
         self.bytes += added;
         self.direct_bytes += added_direct;
@@ -573,19 +605,20 @@ impl<T: CacheValue> Cache<T> {
         };
         let cost = e.cost;
         let new_direct = new_value.direct_gauge_bytes(cost) as u64;
-        {
-            let mut tr = self.tracker.borrow_mut();
-            new_value.tracker_acquire(&mut tr, cost);
+        if procwatch::gauges_enabled() {
+            self.tracker.with_mut(|tr| new_value.tracker_acquire(tr, cost));
         }
         let old = std::mem::replace(&mut e.value, new_value);
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.evict_slot(*k);
+        }
         let old_direct = old.direct_gauge_bytes(cost) as u64;
         self.direct_bytes = self
             .direct_bytes
             .saturating_sub(old_direct)
             .saturating_add(new_direct);
-        {
-            let mut tr = self.tracker.borrow_mut();
-            old.tracker_release(&mut tr);
+        if procwatch::gauges_enabled() {
+            self.tracker.with_mut(|tr| old.tracker_release(tr));
         }
         self.sync_gauge();
     }
@@ -593,27 +626,60 @@ impl<T: CacheValue> Cache<T> {
     #[inline]
     pub(crate) fn remove(&mut self, k: &u64) -> Option<Entry<T>> {
         let prev = self.map.remove(k)?;
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.evict_slot(*k);
+        }
+        self.l1_len = self.map.len();
+        self.note_removed_entry(prev.used, prev.cost, prev.is_promoted());
         self.bytes -= prev.cost as u64;
         self.direct_bytes -= prev.value.direct_gauge_bytes(prev.cost) as u64;
         self.sync_gauge();
-        {
-            let mut tr = self.tracker.borrow_mut();
-            prev.value.tracker_release(&mut tr);
+        if procwatch::gauges_enabled() {
+            self.tracker.with_mut(|tr| prev.value.tracker_release(tr));
         }
         Some(prev)
     }
 
     #[inline]
     pub(crate) fn retain(&mut self, mut f: impl FnMut(&u64, &mut Entry<T>) -> bool) {
-        {
-            let mut tr = self.tracker.borrow_mut();
-            for (_, e) in self.map.extract_if(|k, e| !f(k, e)) {
-                self.bytes -= e.cost as u64;
-                self.direct_bytes -= e.value.direct_gauge_bytes(e.cost) as u64;
-                e.value.tracker_release(&mut tr);
+        let tracker = &self.tracker;
+        let bytes = &mut self.bytes;
+        let direct_bytes = &mut self.direct_bytes;
+        let used_gen = self.used_gen;
+        let used_gen_bytes = &mut self.used_gen_bytes;
+        let prob_bytes = &mut self.prob_bytes;
+        let map = &mut self.map;
+        if procwatch::gauges_enabled() && tracker.0.is_some() {
+            tracker.with_mut(|tr| {
+                for (_, e) in map.extract_if(|k, e| !f(k, e)) {
+                    *bytes -= e.cost as u64;
+                    *direct_bytes -= e.value.direct_gauge_bytes(e.cost) as u64;
+                    if e.used == used_gen {
+                        *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
+                    }
+                    if !e.is_promoted() {
+                        *prob_bytes = prob_bytes.saturating_sub(e.cost as u64);
+                    }
+                    e.value.tracker_release(tr);
+                }
+                tr.prune_detached();
+            });
+        } else {
+            for (_, e) in map.extract_if(|k, e| !f(k, e)) {
+                *bytes -= e.cost as u64;
+                *direct_bytes -= e.value.direct_gauge_bytes(e.cost) as u64;
+                if e.used == used_gen {
+                    *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
+                }
+                if !e.is_promoted() {
+                    *prob_bytes = prob_bytes.saturating_sub(e.cost as u64);
+                }
             }
-            tr.prune_detached();
         }
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.invalidate_all();
+        }
+        self.l1_len = self.map.len();
         self.sync_gauge();
     }
 
@@ -622,15 +688,97 @@ impl<T: CacheValue> Cache<T> {
         self.hints = None;
         self.recycle = None;
         self.ghost = None;
-        {
-            let mut tr = self.tracker.borrow_mut();
-            for (_, e) in self.map.drain() {
-                e.value.tracker_release(&mut tr);
-            }
-            tr.prune_detached();
+        self.l1 = None;
+        self.l1_len = 0;
+        self.has_probationary = false;
+        self.used_gen = 0;
+        self.used_gen_bytes = 0;
+        self.oldest_prob_gen = 0;
+        self.prob_bytes = 0;
+        if procwatch::gauges_enabled() && self.tracker.0.is_some() {
+            let map = &mut self.map;
+            self.tracker.with_mut(|tr| {
+                for (_, e) in map.drain() {
+                    e.value.tracker_release(tr);
+                }
+                tr.prune_detached();
+            });
+        } else {
+            self.map.clear();
         }
         self.bytes = 0;
         self.direct_bytes = 0;
         self.sync_gauge();
+    }
+}
+
+impl Cache<Rc<ParagraphLayout>> {
+    /// Removes `k` when the caller holds the sole remaining reference outside the cache and is
+    /// about to mutate or unwrap the `ParagraphLayout` in place. Releases `LayoutTracker`
+    /// accounting without creating a `DetachedWeak::Paragraph` (keeping `Rc::weak_count == 0`
+    /// so `Rc::get_mut` succeeds) and without detaching single-owner inner `Layout<Ink>`s.
+    #[inline]
+    pub(crate) fn remove_for_inplace(&mut self, k: &u64) -> Option<Entry<Rc<ParagraphLayout>>> {
+        let prev = self.map.remove(k)?;
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.evict_slot(*k);
+        }
+        self.l1_len = self.map.len();
+        self.note_removed_entry(prev.used, prev.cost, prev.is_promoted());
+        self.bytes -= prev.cost as u64;
+        self.direct_bytes -= prev.value.direct_gauge_bytes(prev.cost) as u64;
+        self.sync_gauge();
+        if procwatch::gauges_enabled() {
+            self.tracker.with_mut(|tr| {
+                tr.release_ptr(Rc::as_ptr(&prev.value).addr(), || None);
+                release_paragraph_layouts(&prev.value, tr, false);
+            });
+        }
+        Some(prev)
+    }
+}
+
+fn release_paragraph_layouts(pl: &ParagraphLayout, tracker: &mut LayoutTracker, para_pinned: bool) {
+    let mut blank_buf = [(0usize, 0usize); 4];
+    let mut blank_len = 0usize;
+    let mut blank_overflow: Option<rustc_hash::FxHashMap<usize, usize>> = None;
+    if !para_pinned && procwatch::gauges_enabled() {
+        for p in &pl.paragraphs {
+            if p.is_shaped() && p.start == p.end {
+                let addr = Rc::as_ptr(&p.layout).addr();
+                if let Some((_, c)) = blank_buf[..blank_len].iter_mut().find(|(a, _)| *a == addr) {
+                    *c += 1;
+                } else if blank_len < blank_buf.len() {
+                    blank_buf[blank_len] = (addr, 1);
+                    blank_len += 1;
+                } else {
+                    *blank_overflow
+                        .get_or_insert_with(rustc_hash::FxHashMap::default)
+                        .entry(addr)
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for p in &pl.paragraphs {
+        if !p.is_shaped() {
+            continue;
+        }
+        let addr = Rc::as_ptr(&p.layout).addr();
+        tracker.release_ptr(addr, || {
+            let line_pinned = if para_pinned {
+                true
+            } else if p.start < p.end {
+                Rc::strong_count(&p.layout) > 1
+            } else {
+                let self_refs = blank_buf[..blank_len]
+                    .iter()
+                    .find_map(|&(a, c)| (a == addr).then_some(c))
+                    .or_else(|| blank_overflow.as_ref().and_then(|m| m.get(&addr).copied()))
+                    .unwrap_or(1);
+                Rc::strong_count(&p.layout) > self_refs
+            };
+            line_pinned.then(|| DetachedWeak::Layout(Rc::downgrade(&p.layout)))
+        });
     }
 }

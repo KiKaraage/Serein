@@ -21,6 +21,9 @@ impl Gpu {
         presented: bool,
         hardware_only: bool,
     ) -> Result<Gpu, DisplayDeviceError> {
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        let fallback = false;
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
         let fallback = surface.is_none() && crate::gpu::backend::native_instance(&instance);
         Self::try_picked_with_fallback_for(
             instance,
@@ -383,7 +386,7 @@ impl Gpu {
         // Precompiled uber shaders: a metallib on macOS, DXBC on Windows.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let features = features | wgpu::Features::PASSTHROUGH_SHADERS;
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         let features = features | wgpu::Features::PIPELINE_CACHE;
         features
     }
@@ -493,6 +496,10 @@ mod tests {
         assert_eq!(
             optional.contains(wgpu::Features::TEXTURE_FORMAT_P010),
             cfg!(all(feature = "media", target_os = "linux")),
+        );
+        assert_eq!(
+            optional.contains(wgpu::Features::PIPELINE_CACHE),
+            cfg!(any(target_os = "android", target_os = "linux", target_os = "macos")),
         );
 
         // Explicit compositor features pass through alongside Rune's optional defaults.

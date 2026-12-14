@@ -27,12 +27,12 @@ pub(crate) const STATE_FILE_ENV: &str = "RUNE_DEV_STATE_FILE";
 pub(crate) const STATE_CONTROL_ENV: &str = "RUNE_DEV_STATE_CONTROL";
 
 /// Maximum encoded base64 payload stored in `sessionStorage` (4 MiB).
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum raw snapshot size whose base64 encoding stays within [`MAX_ENCODED_BYTES`] (3 MiB).
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) const MAX_RAW_BYTES: usize = (MAX_ENCODED_BYTES / 4) * 3;
 
@@ -66,19 +66,19 @@ pub(crate) const DESKTOP_MAX_BODY_BYTES: usize = MAX_RAW_BYTES + 4096;
 #[cfg_attr(all(any(target_arch = "wasm32", target_os = "android"), not(test)), allow(dead_code))]
 pub(crate) const DESKTOP_MAX_FILE_BYTES: usize = DESKTOP_HEADER_LEN + DESKTOP_MAX_BODY_BYTES;
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 type SaveFn<S> = Box<dyn Fn(&S) -> Vec<u8>>;
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 type RestoreFn<S> = Box<dyn Fn(&mut S, Vec<u8>)>;
 
 /// Save and restore callbacks registered by [`App::dev_state`](crate::App::dev_state).
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 pub(crate) struct DevState<S> {
     save: SaveFn<S>,
     restore: RestoreFn<S>,
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "hot"))]
 impl<S> DevState<S> {
     pub(crate) fn new(
         save: impl Fn(&S) -> Vec<u8> + 'static,

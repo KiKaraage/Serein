@@ -10,7 +10,6 @@ parley = { version = "0.12", default-features = false, features = ["std"] }
 rune-core = { path = "../rune-core" }
 rune-text = { path = "../rune-text" }
 serde_json = { version = "1" }
-unicode-segmentation = { version = "1.13" }
 zeroize = { version = "1.8" }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

@@ -122,6 +122,10 @@ fn metal_adapter_stays_native_and_advertises_supported_features() {
     assert_eq!(features.contains(wgpu::Features::FLOAT32_FILTERABLE), supports_f32_filter);
     assert_eq!(features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE), supports_rg11);
     assert_eq!(features.contains(wgpu::Features::SHADER_F16), supports_f16);
+    assert_eq!(
+        features.contains(wgpu::Features::PIPELINE_CACHE),
+        super::device::supports_binary_archive(raw),
+    );
     assert_eq!(device.features(), features & WANTED);
     assert!(crate::backend::serves(&device, WANTED));
 
@@ -701,9 +705,12 @@ fn run_f16_compute(device: &wgpu::Device, queue: &wgpu::Queue, input: &[u16]) ->
 
 #[test]
 fn shader_f16_msl_codegen_render_and_compute_match_wgpu_metal() {
-    let [vs_msl, fs_msl] = render_msl(F16_RENDER_WGSL, &[], (3, 0));
-    assert!(vs_msl.contains("half4"), "expected half4 in vertex MSL:\n{vs_msl}");
-    assert!(fs_msl.contains("half4"), "expected half4 in fragment MSL:\n{fs_msl}");
+    #[cfg(feature = "metal-wgsl-compiler")]
+    {
+        let [vs_msl, fs_msl] = render_msl(F16_RENDER_WGSL, &[], (3, 0));
+        assert!(vs_msl.contains("half4"), "expected half4 in vertex MSL:\n{vs_msl}");
+        assert!(fs_msl.contains("half4"), "expected half4 in fragment MSL:\n{fs_msl}");
+    }
 
     let native = native_adapter();
     let theirs = wgpu_metal_adapter();

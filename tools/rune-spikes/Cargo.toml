@@ -45,6 +45,7 @@ rune-kit-core = { path = "../../vendor/rune/crates/rune-kit-core", features = ["
 # Rune's forks must be patched in the consuming workspace root (RFC §3).
 # Path patches into the vendored tree.
 [patch.crates-io]
+wgpu = { path = "../../vendor/rune/vendor/wgpu" }
 wgpu-hal = { path = "../../vendor/rune/vendor/wgpu-hal" }
 naga = { path = "../../vendor/rune/vendor/naga" }
 winit = { path = "../../vendor/rune/vendor/winit" }

@@ -459,7 +459,7 @@ use atlas::MAX_STEADY_PAGES;
 use atlas::{glyph_cache, glyph_emit};
 use atlas::glyph_emit::Face;
 use fonts::hidden_axes::hidden_axes;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use fonts::platform_face;
 #[cfg(test)]
 use fonts::fallback::{self, Route};
@@ -491,6 +491,9 @@ pub struct TextSystem {
     layout_cx: layout::shaper_gauge::TrackedLayoutCx,
     layout_cx_scratch: layout::cache::LayoutCxScratch,
     layouts: Cache<Rc<Layout<Ink>>>,
+    /// Bounded LRU cache for non-redacted `layout_grid_spec` (`GridRow`) layouts, isolated from
+    /// `layouts`, `shapes`, and `layout_ids`.
+    grid_layouts: layout::cache::GridLayoutCache,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
     /// glyphs a new width re-breaks instead of shaping the text again. Backed by `CACHES_GAUGE`.
     shapes: layout::cache::ShapeIndex,
@@ -537,7 +540,7 @@ pub struct TextSystem {
     #[cfg(test)]
     local_embedded_inter: Option<std::sync::Arc<fonts::full_faces::EmbeddedInterDemand>>,
     /// Browser `document.fonts` generation last observed on `wasm32` (`platform_face`).
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     platform_font_gen: u32,
     pub sans: String,
     pub mono: String,
@@ -699,3 +702,6 @@ mod rewrap_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod web_browser_tests;

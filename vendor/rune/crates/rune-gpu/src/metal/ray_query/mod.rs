@@ -40,7 +40,9 @@ use super::resource::BufferRaw;
 use super::submit::Keep;
 use super::{Obj, Shared, send_sync};
 
-pub(super) use build::{encode_build, mark_built, validate_stage_ray_query};
+pub(super) use build::{encode_build, mark_built};
+#[cfg(feature = "metal-wgsl-compiler")]
+pub(super) use build::validate_stage_ray_query;
 
 const _: () = assert!(
     std::mem::size_of::<MTLIndirectAccelerationStructureInstanceDescriptor>()
@@ -65,7 +67,6 @@ pub(super) struct BlasState {
     pub(super) compact: CompactState,
 }
 
-#[derive(Debug)]
 pub(super) struct BlasRaw {
     pub(super) raw: Option<Obj<dyn MTLAccelerationStructure>>,
     pub(super) device_id: usize,
@@ -88,7 +89,6 @@ impl BlasRaw {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalBlas {
     pub(super) raw: Arc<BlasRaw>,
 }
@@ -100,7 +100,6 @@ pub(super) struct TlasState {
     pub(super) dependencies: Vec<Arc<BlasRaw>>,
 }
 
-#[derive(Debug)]
 pub(super) struct TlasRaw {
     pub(super) raw: Option<Obj<dyn MTLAccelerationStructure>>,
     pub(super) device_id: usize,
@@ -122,7 +121,6 @@ impl TlasRaw {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalTlas {
     pub(super) raw: Arc<TlasRaw>,
 }
@@ -135,6 +133,7 @@ struct KeptResidencySet(
 );
 
 send_sync!(BlasRaw, TlasRaw, KeptResidencySet);
+super::shader::debug_stub!(BlasRaw, MetalBlas, TlasRaw, MetalTlas);
 
 impl BlasInterface for MetalBlas {
     fn prepare_compact_async(&self, callback: BlasCompactCallback) {

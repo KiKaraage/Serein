@@ -189,6 +189,28 @@ impl RuntimeCore {
         Some(self.motion.stack_extent(&self.tree.nodes, c)? + self.virtual_omitted_extent(c))
     }
 
+    /// Layout overflow of scroll viewport `i` using Taffy `target` extents rather than presented
+    /// `GrowTrack` heights (negative while content fits).
+    pub(in crate::runtime) fn scroll_layout_overflow(&self, i: usize) -> f64 {
+        let view = self.tree.nodes[i].target;
+        let vp_path = &self.tree.nodes[i].path;
+        let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
+        let content_h = self
+            .scroll_children(i)
+            .map(|c| {
+                let n = &self.tree.nodes[c];
+                let extra = if any_corr {
+                    virtual_omitted_under_in(&self.tree.nodes, &self.commit.virtuals, c, vp_path)
+                } else {
+                    0.0
+                };
+                f64::from(n.target[3] - view[1]) + extra
+            })
+            .reduce(f64::max)
+            .unwrap_or(0.0);
+        content_h - f64::from(view[3] - view[1])
+    }
+
     /// How far scroll viewport `i`'s content reaches past its bottom, negative while it fits.
     pub(in crate::runtime) fn scroll_overflow(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
@@ -242,8 +264,13 @@ impl RuntimeCore {
             }
             let id = self.tree.nodes[i].id;
             let axes = self.tree.nodes[i].scroll_axes;
+            let shared_t_stop = self
+                .scroll
+                .scrolls
+                .get(&id)
+                .and_then(|st| crate::runtime::scroll_fling::shared_linear_t_stop(st, axes));
             if axes.x() {
-                moving |= self.step_scroll_x(i, dt, catch_up);
+                moving |= self.step_scroll_x(i, dt, catch_up, shared_t_stop);
             }
             // A horizontal viewport doesn't move vertically, even with content taller than it.
             let overflow = if axes.y() {
@@ -325,7 +352,6 @@ impl RuntimeCore {
             }
             let stack_growing = laid.is_some() && self.viewport_growing(i);
             let allow_rubber_y = self.allows_rubber_band(id, false);
-            let instant_y = self.reduced_motion || self.settled;
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                 continue;
             };
@@ -335,9 +361,12 @@ impl RuntimeCore {
                 && matches!(st.mode, ScrollMode::Momentum { .. } | ScrollMode::Rest(_));
             if !elastic_y {
                 st.coast_elastic[1] = false;
+                st.coast_decel[1] = 0.0;
+                st.coast_keep_reduced[1] = false;
             }
             if elastic_y {
                 st.frame_scroll_motion = true;
+                let instant_y = (self.reduced_motion && !st.coast_keep_reduced[1]) || self.settled;
                 let vel = st.coast();
                 let (next_v, elastic_moving, source, moved) =
                     crate::runtime::scroll_fling::step_elastic_coast(
@@ -347,6 +376,10 @@ impl RuntimeCore {
                         dt,
                         allow_rubber_y,
                         instant_y,
+                        crate::runtime::scroll_fling::CoastBrake::from_decel(
+                            st.coast_decel[1],
+                            shared_t_stop,
+                        ),
                     );
                 let _ = scroll_mode::step(
                     &mut st.mode,
@@ -361,6 +394,10 @@ impl RuntimeCore {
                     moving = true;
                 } else {
                     st.coast_elastic[1] = false;
+                    st.coast_decel[1] = 0.0;
+                    if !st.snap.was_coasting(false) {
+                        st.coast_keep_reduced[1] = false;
+                    }
                     st.land(sp.stick_bottom);
                 }
                 if track_hand && dt > 0.0 && moved {
@@ -380,7 +417,12 @@ impl RuntimeCore {
                         st.frame_scroll_motion = true;
                         let snap_hand = !direct && matches!(to, GlideTo::Snap(_)) && st.hand_at(now);
                         let before = st.offset;
-                        moving |= scroll_bottom::glide(st, dt);
+                        if self.settled && let GlideTo::Snap(aim) = to {
+                            st.offset = aim.clamp(0.0, st.max);
+                            st.land(sp.stick_bottom);
+                        } else {
+                            moving |= scroll_bottom::glide(st, dt);
+                        }
                         if direct {
                             st.moved();
                         }

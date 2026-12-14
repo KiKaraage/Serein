@@ -112,14 +112,16 @@ impl RuntimeCore {
         if std::mem::take(&mut one.request_poll) {
             one.wakes.push(std::time::Duration::ZERO);
         }
+        let live_only = one.live_only;
         let local_only = one.stays_local();
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
-        self.commit.dirty |= changed;
-        if (changed || retained_pending) && !local_only {
+        let dirty_changed = changed && !live_only;
+        self.commit.dirty |= dirty_changed;
+        if (dirty_changed || retained_pending) && !local_only {
             app.notify_state_changed();
         }
-        if changed && !self.live_visible() {
+        if dirty_changed && !self.live_visible() {
             self.drop_images();
         }
         (stale, minimize)
@@ -178,7 +180,10 @@ impl RuntimeCore {
             if self.kbd.focus.path().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
                 self.commit.dirty = true;
-            } else if matches!(self.kbd.focus_request, Some(focus_machine::FocusRequest::Focus(..))) {
+            } else if matches!(
+                self.kbd.focus_request,
+                Some(focus_machine::FocusRequest::Focus(..) | focus_machine::FocusRequest::StepIn { .. })
+            ) {
                 self.kbd.focus_request = None;
             }
             // An explicit blur is not the temporary pointer-down blur of a scrim, and nothing
@@ -187,7 +192,16 @@ impl RuntimeCore {
             self.kbd.focus.step(focus_machine::FocusEvent::Settled);
         }
         if let Some((scope, key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
-            self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(scope, key, ring, ask));
+            self.kbd.focus_request = Some(match ask {
+                crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn => {
+                    focus_machine::FocusRequest::StepIn {
+                        scope: scope.unwrap_or_default(),
+                        backward: ask == crate::el::FocusAsk::PreviousIn,
+                        ring,
+                    }
+                }
+                _ => focus_machine::FocusRequest::Focus(scope, key, ring, ask),
+            });
             self.commit.dirty = true;
         } else if !had_explicit && matches!(return_op, Some(crate::el::MenuReturnFocusOp::Restore)) {
             if let Some(saved) = self.kbd.access_keys.take_saved_focus() {
@@ -463,6 +477,7 @@ impl RuntimeCore {
         if let Some(on) = tx.take_cold(|cold| &mut cold.wheel_glide) { self.set_wheel_glide(on); }
         if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }
         if let Some(on) = tx.take_cold(|cold| &mut cold.trackpad_momentum) { self.set_trackpad_momentum(on); }
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
         if let Some(rewind) = tx.take_cold(|cold| &mut cold.rewind) { self.motion.set_rewind(rewind); }
         self.latch_focus(tx);
         if tx.take_cold(|cold| &mut cold.cancel_pointer) {

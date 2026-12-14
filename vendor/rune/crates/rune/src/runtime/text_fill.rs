@@ -36,6 +36,44 @@ fn effective_reach(is_input: bool, rows: (f32, f32), reach: Option<f32>) -> f32 
     }
 }
 
+/// Coordinate ceiling (`2^22`) below which `f32` ULP is at most `0.25`, keeping `q.y + q.height`
+/// monotonic across paragraphs with `height >= 1.0` so `partition_point` cannot skip a waiting
+/// record.
+const SAFE_F32_MONO_LIMIT: f32 = 4_194_304.0;
+
+/// Whether `p` has any unshaped paragraph overlapping the inclusive vertical band `[top, bottom]`.
+#[inline]
+fn has_waiting_in_rows(p: &crate::text::ParagraphLayout, top: f32, bottom: f32) -> bool {
+    if !p.waiting() || top.is_nan() || bottom.is_nan() {
+        return false;
+    }
+    let Some(first) = p.paragraphs.first() else {
+        return false;
+    };
+    let from = if first.y + first.height >= top
+        || TextFlow::Paragraphs(p).height() >= SAFE_F32_MONO_LIMIT
+        || top.abs() >= SAFE_F32_MONO_LIMIT
+        || p.paragraphs
+            .last()
+            .is_some_and(|l| l.y.abs() >= SAFE_F32_MONO_LIMIT)
+    {
+        0
+    } else {
+        let mut from = p.paragraphs.partition_point(|q| q.y + q.height < top);
+        while from > 0
+            && (p.paragraphs[from - 1].height < 1.0
+                || p.paragraphs[from - 1].y + p.paragraphs[from - 1].height >= top)
+        {
+            from -= 1;
+        }
+        from
+    };
+    p.paragraphs[from..]
+        .iter()
+        .take_while(|q| q.y <= bottom)
+        .any(|q| !q.is_shaped() && q.y + q.height >= top)
+}
+
 #[inline]
 fn has_waiting_in_reach(
     p: &crate::text::ParagraphLayout,
@@ -48,9 +86,7 @@ fn has_waiting_in_reach(
     if eff_reach.is_infinite() {
         return true;
     }
-    p.paragraphs.iter().any(|q| {
-        !q.is_shaped() && q.y + q.height >= rows.0 - eff_reach && q.y <= rows.1 + eff_reach
-    })
+    has_waiting_in_rows(p, rows.0 - eff_reach, rows.1 + eff_reach)
 }
 
 /// Visible vertical row range (in unscaled layout device pixels) drawn by `paint_content` and `fill_visible_by_line`.
@@ -87,16 +123,7 @@ impl types::TreeState {
             let Some(crate::text::TextLayout::Paragraphs(p)) = &n.text_layout() else {
                 return false;
             };
-            if !p.waiting() {
-                return false;
-            }
-            if n.input.is_some() {
-                return true;
-            }
-            let reach = (r1 - r0).max(0.0) + 1.0;
-            p.paragraphs
-                .iter()
-                .any(|q| !q.is_shaped() && q.y + q.height >= r0 - reach && q.y <= r1 + reach)
+            has_waiting_in_reach(p, (r0, r1), effective_reach(n.input.is_some(), (r0, r1), None))
         })
     }
 }
@@ -252,30 +279,28 @@ impl RuntimeCore {
             };
         let rows = visible_text_rows(spec, rest_y, shown, tk, raster, s);
         let rows = (rows.start, rows.end);
-        if !p
-            .paragraphs
-            .iter()
-            .any(|q| !q.is_shaped() && q.y + q.height >= rows.0 && q.y <= rows.1)
-        {
+        if !has_waiting_in_rows(p, rows.0, rows.1) {
             return;
         }
         let unwrapped = !spec.wrap;
-        let p = p.clone();
+        let old_full_width = TextFlow::Paragraphs(p).full_width();
+        let Some(crate::text::TextLayout::Paragraphs(mut p)) =
+            self.tree.nodes[i].take_text_layout()
+        else {
+            return;
+        };
         // Enter `FrameStage::Text` directly instead of `frame::profile::Scope(Phase::Text)` so
         // nested `rune-text` shaping scopes unwind cleanly in `AttemptReducer` without
         // double-accumulating `Phase::Text` wall time in `frame/profile.rs`.
         let _text_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Text);
-        if let Some((built, moved)) =
+        let filled =
             self.text
-                .fill_paragraphs(&p, std::time::Duration::MAX, rows, 0.0)
-        {
-            let width_moved = unwrapped
-                && (TextFlow::Paragraphs(&built).full_width()
-                    - TextFlow::Paragraphs(&p).full_width())
-                .abs()
-                    > 0.5;
-            self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));
+                .fill_paragraphs_in_place(&mut p, std::time::Duration::MAX, rows, 0.0);
+        let width_moved = unwrapped
+            && (TextFlow::Paragraphs(&p).full_width() - old_full_width).abs() > 0.5;
+        self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+        if let Some(moved) = filled {
             self.tree.nodes[i].set_text_epoch(self.text.text_epoch());
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
             if moved || width_moved {
@@ -402,36 +427,31 @@ impl RuntimeCore {
             } else {
                 budget
             };
-            let Some(crate::text::TextLayout::Paragraphs(p)) = self.tree.nodes[i].text_layout()
+            let old_full_width = match self.tree.nodes[i].text_layout() {
+                Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting() => {
+                    TextFlow::Paragraphs(p).full_width()
+                }
+                _ => continue,
+            };
+            let Some(crate::text::TextLayout::Paragraphs(mut p)) =
+                self.tree.nodes[i].take_text_layout()
             else {
                 continue;
             };
-            if !p.waiting() {
-                continue;
-            }
             let eff_reach = effective_reach(is_input, rows, reach);
-            let p = p.clone();
-            let Some((built, moved)) = self.text.fill_paragraphs(&p, rem_budget, rows, eff_reach)
+            let Some(moved) = self
+                .text
+                .fill_paragraphs_in_place(&mut p, rem_budget, rows, eff_reach)
             else {
+                self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
                 continue;
             };
             shaped_any = true;
             let width_moved = self.tree.nodes[i].text().is_some_and(|spec| !spec.wrap)
-                && (TextFlow::Paragraphs(&built).full_width()
-                    - TextFlow::Paragraphs(&p).full_width())
-                .abs()
-                    > 0.5;
-            if is_input {
-                more |= built.waiting();
-            } else {
-                more |= built.paragraphs.iter().any(|q| {
-                    !q.is_shaped()
-                        && q.y + q.height >= rows.0 - eff_reach
-                        && q.y <= rows.1 + eff_reach
-                });
-            }
+                && (TextFlow::Paragraphs(&p).full_width() - old_full_width).abs() > 0.5;
+            more |= has_waiting_in_reach(&p, rows, eff_reach);
             let n = &mut self.tree.nodes[i];
-            n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));
+            n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
             n.set_text_epoch(self.text.text_epoch());
             n.epoch = paint_keep::next_epoch();
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);

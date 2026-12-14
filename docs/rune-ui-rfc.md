@@ -1422,3 +1422,33 @@ in-sandbox (`Compiling rune-shell ... /run/build/serein/tools/rune-shell`).
 **This bundle is the Rune shell**, installed under the same app-id
 `cz.viceverse.serein` as J21 decided. No launch/login attempted (no
 display on this host; synthetic-data gate). Nothing pushed.
+
+### J23 — 2026-12-14: headless layout runs (host binary green; Flatpak binary cannot headless)
+
+Exercised Rune's headless tooling (`--tree` element dumps + `--snap` PNG
+renders, `--settle`) against the debug host binary built from
+`tools/rune-shell` at the J22 rev, at five sizes. All ten runs exit 0 and
+produce a tree JSON + a valid PNG (2240×1520 px at 1120×760pt = 2×
+scale, 720×1280 at 360×640, etc.):
+
+- wide 1120×760: `rail`+`sidebar`+`members`+`composer` present, 9 demo
+  `msg-` rows, no `narrow-nav`;
+- stepped 600×700: `sidebar` present, `members` hidden (500–768 stepped
+  hiding), 9 rows;
+- edge 768×700: `members` back (boundary is ≥768 wide);
+- narrow 360×640 and edge 499×700: `sidebar`/`members`/`rail` gone,
+  `narrow-nav` + `nav-channels`/`nav-chat` present, `conversation` +
+  `composer` present, 9 rows.
+
+This matches the in-process `Runtime` layout tests (30/30, J22) through
+the real binary entry points (`rune::run` → `tooling::try_headless`).
+**Flatpak binary limitation (proven):** the installed
+`/app/bin/serein` exits 1 on `--tree` with `neither WAYLAND_DISPLAY nor
+WAYLAND_SOCKET nor DISPLAY is set` (winit event-loop init in
+`vendor/winit/.../mod.rs:765` happens before headless dispatch), even
+inside `flatpak run --command=sh`; stubbing `WAYLAND_DISPLAY` just
+moves the failure to `Could not find wayland compositor`. So headless
+layout verification must use the host binary, not the sandbox binary —
+the sandbox binary's headless path needs a display socket (Xvfb/Wayland
+compositor) that this host does not provide. No code changed; outputs
+in `/tmp/headless-layout/` (regenerable), shell target reclaimed.

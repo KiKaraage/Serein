@@ -1190,3 +1190,44 @@ target reclaimed to keep ≥15 GB, spikes target reclaimed after).
 the wasmi pin).
 
 **Flatpak output.** Built next (J20 records the build).
+
+### J20 — 2026-12-14: Flatpak built and installed (upstream + rev-bump tree)
+
+**Flow** (upstream `packaging/flatpak/README.md` verbatim): flathub
+remote + `org.freedesktop.Sdk.Extension.llvm22//26.08` installed (was
+missing on this host), preparation regression tests 4/4, then
+`python3 packaging/flatpak/build.py target/flatpak-build` inside tmux.
+The stale Nov-2 build directory was removed first (build.py refuses an
+existing destination; the old 44 MB bundle was superseded anyway).
+
+**Result: BUILDEXIT:0**, wall clock 07:26→11:14 (~3 h 48 min, 2-core /
+3.7 GB host). Phases: prepare (~6 min: tracked-files copy incl.
+`vendor/rune` at 6310d14, rust sysroot copy, `cargo vendor --locked` of
+the merged lockfile); GNOME runtime already present; gst-plugins-good
+ximagesrc module downloaded + SHA-verified by flatpak-builder; sandbox
+offline release build (`cargo xtask package --format dir` →
+`cargo build --release --locked -p serein --no-default-features`) —
+the fat-LTO codegen of the final binary thrashed swap for ~2.5 h (final
+rustc: ~15 min CPU over 2 h 36 min wall, RAM saturated, 10–13 GB of
+23 GB swap used; host proved it completes — the Nov 2 build did the
+same); then OSTree export, static deltas, bundle.
+
+**Outputs** (`target/flatpak-build/`, gitignored):
+- `Serein-linux.flatpak` — 55 MB standalone bundle (magic `flatpak\x00`).
+- `repo/` — 72 MB OSTree repo, `app/cz.viceverse.serein/x86_64/master`
+  at delta `d0a7d5b0a6`.
+- `serein.flatpakref` — one-click repo install file.
+
+**Installed** per README Option B: `flatpak install --user` replaced the
+stale Nov 2 build (`app/cz.viceverse.serein/x86_64/master`, 115.3 MB).
+Sandbox contents verified without launching the app (no display on this
+host; no login or account activity attempted, per the synthetic-data
+gate): `/app/bin/serein` 109.7 MB release binary, metainfo, icons,
+app-info, exit 0 from `flatpak run --command=sh`.
+
+**Pre-build gates:** packaging unittest 4/4, shipped i18n 6/6 (the only
+files we changed vs upstream are the 15 locale catalogs), shell 27/27,
+all 7 spikes green (J19). `cargo xtask check` (full fmt + clippy + test
+matrix) was **not** run locally — the Rust tree is upstream's CI-green
+merge plus our excluded-workspace port code, but run it before any
+push/PR. Nothing pushed (local-only per Q12 and the working agreements).

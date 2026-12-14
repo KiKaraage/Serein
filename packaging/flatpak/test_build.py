@@ -112,7 +112,11 @@ class PreparationTest(unittest.TestCase):
                     return str(compiler)
                 if args[-1] == "--version":
                     return "rustc 1.100.1 (fixture)"
-                self.assertEqual(args, ("rustup", "run", "1.100.1", "cargo", "vendor", "--locked", "cargo-vendor"))
+                self.assertIn(args, [
+                    ("rustup", "run", "1.100.1", "cargo", "vendor", "--locked", "cargo-vendor"),
+                    ("rustup", "run", "1.100.1", "cargo", "vendor", "--locked",
+                     "--manifest-path", "tools/rune-shell/Cargo.toml", "tools/rune-shell/cargo-vendor"),
+                ])
                 self.assertEqual(cwd, destination / "source")
                 return '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "cargo-vendor"'
 

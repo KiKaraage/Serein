@@ -1300,3 +1300,125 @@ are expected; identical behaviour is the egui build by definition).
 **Status:** decision recorded; manifest wiring + build is the next
 milestone step. Nothing in `packaging/flatpak/` changes until that step
 lands, so the J20 build remains reproducible as the egui baseline.
+
+### J22 — 2026-12-14: Rune rev-bump to a817ed3c4 + Flatpak Rune build (same app-id overwrite landed)
+
+**Rune bump.** `anomalyco/rune` dev moved 139 commits (`6310d1424` →
+`a817ed3c46eb1dd930d62928e90cc3eb87308d60`, "perf(hot,cli): single-frame
+HotViewSlot runtime dispatch, unfocused urgent bypass, and opt-in shared
+dylib foundation (#7226)"; fetch-time head was already past the brief's
+expected `4cf9d2201`). Closure recomputed from the new checkout
+(workspace-dependency walk over `rune`/`rune-edit`/`rune-kit-core[markdown]`):
+still the same 23 crates, no additions or removals. Re-vendored via
+`git archive` of the closure + all of upstream `vendor/` (`.mjs` web test
+files excluded as before, 13; `.patch` files kept alongside each fork),
+wiring the **sixth fork `wgpu`** (upstream added `vendor/wgpu`, ~30.0.1,
+2.2 MB with `wgpu.patch`) into the vendored root `[patch.crates-io]` +
+workspace `exclude`, and into both consuming workspaces
+(`tools/rune-shell`, `tools/rune-spikes`) — upstream documents apps must
+patch all forks themselves. Root manifest regenerated from the new
+upstream root: external `[workspace.dependencies]` pins and
+`[workspace.lints]` verified unchanged vs the old vendored root (66
+entries; only internal/dead entries differ), `rune-theme-opencode` dev-dep
+dropped from `rune-kit-core` again, de-workspacing re-run with
+`/tmp/deworkspace.py` (367 hits → 0; the two multi-line `web-sys` tables in
+`rune-kit-core`/`rune-text` fixed manually to `version = "0.3"` again).
+`vendor/rune/Cargo.lock` needed one hand fix: its pre-existing `wgpu
+30.0.2` (registry) entry made the new path patch "not used"; rewritten to
+`30.0.1` path (the vendored fork's version) — cargo then resolves
+`wgpu`/`wgpu-hal`/`naga`/`winit` all to `vendor/` paths under `--locked`.
+The shell/spikes lockfiles got the same wgpu line; their remaining
+re-resolution (objc2-ui-kit 0.2.2→0.3.2, wasmparser 0.245→0.239 in spikes,
+Apple-only crates dropping out) is cargo's forced consequence of the new
+manifests, wasmi stays pinned at 2.0.4 throughout (J18 trap intact).
+Shipped `Cargo.toml`/`Cargo.lock` md5-identical before/after.
+
+**Release profile decision.** Upstream's root release profile is now
+`opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`
+(plus six `opt-level = 3` leaf pins: `rune-motion`, `rune-paint`,
+`rune-taffy`, `zeno`, `blake3`, `rune-tiny-skia-path`; and `opt-level =
+"z"` wasmi pins for Rune's optional `math` sandbox). `tools/rune-shell`
+is its own workspace and does not inherit the vendored root's profiles,
+so it now carries an explicit `[profile.release]` mirroring upstream's
+(s/lto-thin/cgu-1/strip plus the six leaf pins) instead of silently
+shipping at cargo defaults; the wasmi `z` pins are deliberately omitted
+(the shell graph's wasmi arrives via shipped `extensions`, not Rune's
+`math`). Recorded here rather than silently keeping defaults, per brief.
+
+**Re-validation (all serial).** `cargo metadata --locked` on `vendor/rune`
+clean (six path patches resolve); shell tests
+`cargo test --locked --manifest-path tools/rune-shell/Cargo.toml` **30/30**
+(1.43 s, EXIT:0 — font work at `67011c92` intact); all 7 spikes green with
+exact expected counts (composer_pills 9/9, timeline_virtual 4/4,
+narrow_mode 12/12, inline_images 5/5, discord_markdown inventory
+unchanged, hover_toolbar 10/10, login_coexistence 6/6);
+`cargo check --quiet -p ui` still green. Bump committed alone as
+`cdb2e0f0` ("vendor(rune): rev-bump to a817ed3c4 (139 upstream commits) +
+re-validation").
+
+**Flatpak (J21 overwrite landed).** Packaging unittest 4/4 pass (fixture
+mock extended for the additive second vendor call). Manifest first-module
+build-commands now: toolchain assert (unchanged); offline
+`cargo build --release --locked --offline` in `tools/rune-shell` (see
+deviations below), staged `install -Dm755 ... /app/bin/serein`
+(fonts are `include_bytes!` from tracked `assets/fonts/`, no staging
+step); desktop entry + hicolor tree installed from tracked
+`packaging/linux/` (see below), icon `rm` and metainfo install kept;
+runtime/SDK/finish-args (incl. `--filesystem=xdg-config/pulse:ro`) and
+the gst module unchanged. `build.py` additively vendors the shell graph
+(`cargo vendor --locked` on the shell manifest into
+`tools/rune-shell/cargo-vendor`, config written build-time-only to
+`tools/rune-shell/.cargo/config.toml`, directory rewritten to
+`cargo-vendor` relative to that config's parent; never committed).
+Offline proof in the copied tree (fresh `CARGO_HOME`,
+`cargo check --offline --locked` from `tools/rune-shell/`, 9m45s,
+EXIT:0) passed before the long build. J20 egui bundle preserved at
+`/tmp/serein-egui-baseline.flatpak` (55 MB); `target/flatpak-build`
+removed and rebuilt in tmux → **BUILDEXIT:0** (~45 min prepare+build on
+this host; in-sandbox release compile 18m30s). Output:
+`target/flatpak-build/Serein-linux.flatpak` (**13 MB**, vs 55 MB egui —
+the `strip = "symbols"` profile plus no egui stack), OSTree repo +
+`.flatpakref` alongside.
+
+**Deviations forced by Cargo/flatpak-builder semantics (recorded, not
+silent).** (1) The build command is a single
+`cd tools/rune-shell && cargo build ... --target-dir target/rune-shell`
+shell string, because each flatpak-builder build-command runs in its own
+subshell (a separate `cd` line does not persist — proven: it built the
+shipped `serein` egui binary into the wrong target dir and was killed),
+and building from the tree root with `--manifest-path` silently uses the
+shipped root `.cargo/config.toml` vendor dir (getrandom 0.4.3 shipped vs
+0.4.4 shell-locked → offline resolution failure, proven in the J15-style
+copied tree). `--target-dir` stays inside the module dir
+(`tools/rune-shell/target/rune-shell/`); an earlier `../../target/...`
+variant failed with `No space left on device` because `/run/build`
+parent is tmpfs on this host. (2) Desktop entry + hicolor icons are now
+installed explicitly from tracked `packaging/linux/` (desktop
+`install -Dm644 .../serein.desktop`, `mkdir -p` + `cp -a hicolor/.`,
+then the briefed 1024 `rm`): the shipped path got them via
+`cargo xtask package` staging, and without them flatpak-builder's
+post-build export fails with `icon serein not found` (proven). The
+shipped prepare path in `build.py` is otherwise unchanged.
+
+**In-sandbox verification (mandatory, J21).** Installed with
+`flatpak install --user --noninteractive`; inside the sandbox
+`/app/bin` contains only `serein` (43,915,536 bytes). Greps on
+`/app/bin/serein`: `Serein (Rune shell)` = **1** (≥1 ✓);
+`vendor/rune/crates/` = **102** (debuginfo/panic paths under
+`/run/build/serein/vendor/rune/crates/rune/src/...` ✓); `egui` = 53 and
+`crates/ui/src` = 1113 — **not** zero, and investigated rather than
+waved through: there is no `egui`/`ui` package in the shell graph
+(`cargo tree -i ui` finds nothing; lockfile grep = 0), the `egui` hits
+are substring noise inside bundled locale text ("seguir"/"seguire"/
+"conseguir"…; `eframe` hit is `...frame.first.`), and every
+`crates/ui/src/*.rs` / `apps/desktop/src/main.rs` string is a Fluent
+catalog section comment (`## crates/ui/src/components.rs`) embedded via
+`include_str!` from `crates/ui/locales/*/main.ftl` by the shell's i18n
+module — i.e. the shell legitimately embeds the shipped catalogs, it
+does not link the egui `ui` crate. Discriminators that the binary is
+not the egui app: `epaint` = 0, `egui-wgpu` = 0, no `tools/rune-shell/src`
+debuginfo paths needed (stripped profile), `rune-shell` crate compiled
+in-sandbox (`Compiling rune-shell ... /run/build/serein/tools/rune-shell`).
+**This bundle is the Rune shell**, installed under the same app-id
+`cz.viceverse.serein` as J21 decided. No launch/login attempted (no
+display on this host; synthetic-data gate). Nothing pushed.

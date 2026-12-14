@@ -10,10 +10,12 @@ use super::Uploads;
 
 mod spans;
 pub use spans::{
-    MAX_NORMALIZED_CLEAN_SPANS, MAX_UPLOAD_CLEAN_SPANS, UploadCleanSpan, UploadCleanSpans,
+    MAX_EXCLUSION_RANGES, MAX_NORMALIZED_CLEAN_SPANS, MAX_UPLOAD_CLEAN_SPANS,
+    PrefixExclusionRanges, PrefixScopeContext, UploadCleanSpan, UploadCleanSpans,
     assert_prefix_matches_shadow, assert_span_matches_shadow, assert_suffix_matches_shadow,
     check_release_boundary_guard, check_release_span_guard, check_release_suffix_guard,
-    prefix_at_layer_depth_zero, span_has_no_layers, tail_layers_valid,
+    prefix_at_layer_depth_zero, span_disjoint_from_ranges, span_has_no_layers,
+    span_inside_top_scope, tail_layers_valid,
 };
 
 const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
@@ -105,7 +107,7 @@ pub struct ShadowPrefixStamp {
     pub atlas_resets: u64,
     pub atlas_binding_gen: u64,
     pub atlas_page_count: usize,
-    pub atlas_content_gen: u64,
+    pub atlas_structural_gen: u64,
     pub lcd_frame: bool,
     pub text_emit_key: u64,
     pub image_epoch: u64,
@@ -127,9 +129,9 @@ pub struct UploadPrefixRejectReasons {
     pub stream_or_paint_mismatch: u64,
     /// Device, buffer gen/capacity, reallocation, staging loss, or unsubmitted flush invalidated buffer.
     pub device_or_buffer_changed: u64,
-    /// Glyph atlas reset, page count/rebind, LCD mode, `text_emit_key`, or `atlas_content_gen` changed.
+    /// Glyph atlas reset, page count/rebind, LCD mode, `text_emit_key`, or `atlas_structural_gen` changed.
     pub atlas_epoch_changed: u64,
-    /// Image atlas `image_content_gen` changed (upload, refresh, resize, or prune).
+    /// Image atlas `image_structural_gen` changed (drop, unbind, resize, compaction, relocation, or prune).
     pub image_epoch_changed: u64,
     /// Viewport, scale, sRGB/fade mode, or custom layer draws changed.
     pub surface_or_env_changed: u64,
@@ -220,7 +222,7 @@ pub struct PrefixEnv {
     pub unsubmitted_flush: bool,
     pub host_lost: bool,
     pub atlas_reset_or_rebound: bool,
-    pub atlas_gen_before: u64,
+    pub atlas_structural_gen_before: u64,
     pub atlas_resets: u64,
     pub atlas_binding_gen: u64,
     pub atlas_page_count: usize,
@@ -276,14 +278,42 @@ pub fn validate_prefix_proof(
     instances: &[Instance],
     strict_check: bool,
 ) -> PrefixDecision {
-    let full = cfg!(debug_assertions) || strict_check || proof.is_some_and(|p| p.strict_verify);
-    validate_prefix_proof_with_mode(
+    validate_prefix_proof_with_context(
         proof,
         is_ui,
         shadow,
         shadow_stamp,
         env,
         baseline_top_scopes,
+        None,
+        instances,
+        strict_check,
+    )
+}
+
+/// Validates `proof` with optional exact custom-draw and effect-scope exclusion context.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn validate_prefix_proof_with_context(
+    proof: Option<&UploadPrefixProof>,
+    is_ui: bool,
+    shadow: Option<(&[Instance], Option<u64>)>,
+    shadow_stamp: Option<&ShadowPrefixStamp>,
+    env: &PrefixEnv,
+    baseline_top_scopes: Option<&[(u32, u32)]>,
+    scope_ctx: Option<&PrefixScopeContext<'_>>,
+    instances: &[Instance],
+    strict_check: bool,
+) -> PrefixDecision {
+    let full = cfg!(debug_assertions) || strict_check || proof.is_some_and(|p| p.strict_verify);
+    validate_prefix_proof_with_mode_and_context(
+        proof,
+        is_ui,
+        shadow,
+        shadow_stamp,
+        env,
+        baseline_top_scopes,
+        scope_ctx,
         instances,
         full,
     )
@@ -292,6 +322,7 @@ pub fn validate_prefix_proof(
 /// Inner validation entry point parameterized over `full_assert` (`true` for debug/strict bit-exact
 /// `[0..prefix_len)` assertion; `false` for the 3-point release boundary guard).
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn validate_prefix_proof_with_mode(
     proof: Option<&UploadPrefixProof>,
     is_ui: bool,
@@ -299,6 +330,32 @@ pub fn validate_prefix_proof_with_mode(
     shadow_stamp: Option<&ShadowPrefixStamp>,
     env: &PrefixEnv,
     baseline_top_scopes: Option<&[(u32, u32)]>,
+    instances: &[Instance],
+    full_assert: bool,
+) -> PrefixDecision {
+    validate_prefix_proof_with_mode_and_context(
+        proof,
+        is_ui,
+        shadow,
+        shadow_stamp,
+        env,
+        baseline_top_scopes,
+        None,
+        instances,
+        full_assert,
+    )
+}
+
+/// Inner validation entry point parameterized over both `full_assert` and exact exclusion context.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_prefix_proof_with_mode_and_context(
+    proof: Option<&UploadPrefixProof>,
+    is_ui: bool,
+    shadow: Option<(&[Instance], Option<u64>)>,
+    shadow_stamp: Option<&ShadowPrefixStamp>,
+    env: &PrefixEnv,
+    baseline_top_scopes: Option<&[(u32, u32)]>,
+    scope_ctx: Option<&PrefixScopeContext<'_>>,
     instances: &[Instance],
     full_assert: bool,
 ) -> PrefixDecision {
@@ -336,19 +393,28 @@ pub fn validate_prefix_proof_with_mode(
     else {
         return rej(RejectReason::StreamOrPaintMismatch);
     };
+    let ctx = scope_ctx.copied().unwrap_or_default();
     if env.target_viewport != stamp.target_viewport
         || proof.paint_vp_bits != stamp.paint_vp_bits
         || proof.scale_bits != stamp.scale_bits
         || env.srgb_mode != stamp.srgb_mode
-        || !spans::clean_spans_clear_of_custom_draws(proof, env, suffix_start)
+        || !spans::clean_spans_clear_of_custom_draws(
+            proof,
+            env,
+            suffix_start,
+            instances.len(),
+            ctx.custom_ranges,
+        )
     {
         return rej(RejectReason::SurfaceOrEnvChanged);
     }
+    // Admit append-only secondary glyph atlas growth (`env.atlas_page_count >= stamp.atlas_page_count`)
+    // whenever existing pages preserved their generations (no reset, eviction, rebind, or LCD shift).
     if env.atlas_reset_or_rebound
-        || env.atlas_gen_before != stamp.atlas_content_gen
+        || env.atlas_structural_gen_before != stamp.atlas_structural_gen
         || env.atlas_resets != stamp.atlas_resets
         || env.atlas_binding_gen != stamp.atlas_binding_gen
-        || env.atlas_page_count != stamp.atlas_page_count
+        || env.atlas_page_count < stamp.atlas_page_count
         || env.lcd_frame != stamp.lcd_frame
         || proof.text_emit_key != stamp.text_emit_key
     {
@@ -358,14 +424,16 @@ pub fn validate_prefix_proof_with_mode(
         return rej(RejectReason::ImageEpochChanged);
     }
     let baseline_layered = !stamp.nonlayered || !env.baseline_nonlayered;
-    let layer_ok = !stamp.has_effect_or_backdrop
-        && !env.baseline_has_effect_or_backdrop
+    let baseline_fx_ok = (!stamp.has_effect_or_backdrop && !env.baseline_has_effect_or_backdrop)
+        || ctx.effect_ranges.is_some();
+    let layer_ok = baseline_fx_ok
         && spans::clean_spans_layers_valid(
             proof,
             instances,
             baseline_layered,
             baseline_top_scopes,
             suffix_start,
+            &ctx,
         );
     if !layer_ok {
         return rej(RejectReason::LayerOrEffectActive);
@@ -587,7 +655,7 @@ impl Renderer {
         unsubmitted_flush: bool,
         host_lost: bool,
         atlas_reset_or_rebound: bool,
-        atlas_gen_before: u64,
+        atlas_structural_gen_before: u64,
     ) -> PrefixEnv {
         let has_surfaces = self.has_any_surfaces();
         let mut first_custom_layer_draw = usize::MAX;
@@ -640,12 +708,12 @@ impl Renderer {
             unsubmitted_flush,
             host_lost,
             atlas_reset_or_rebound,
-            atlas_gen_before,
+            atlas_structural_gen_before,
             atlas_resets: self.uploads.atlas_resets,
             atlas_binding_gen: self.layers.binding_generation(),
             atlas_page_count: self.atlas_pages.len(),
             lcd_frame: self.lcd_frame,
-            image_epoch: self.layers.image_content_gen,
+            image_epoch: self.layers.image_structural_gen,
             target_viewport,
             srgb_mode,
             has_surfaces,
@@ -691,10 +759,10 @@ impl Renderer {
             atlas_resets: self.uploads.atlas_resets,
             atlas_binding_gen: self.layers.binding_generation(),
             atlas_page_count: self.atlas_pages.len(),
-            atlas_content_gen: self.layers.atlas_content_gen,
+            atlas_structural_gen: self.layers.atlas_structural_gen,
             lcd_frame: self.lcd_frame,
             text_emit_key: proof.text_emit_key,
-            image_epoch: self.layers.image_content_gen,
+            image_epoch: self.layers.image_structural_gen,
             scale_bits: proof.scale_bits,
             paint_vp_bits: proof.paint_vp_bits,
             target_viewport,

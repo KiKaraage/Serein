@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use crate::el::Tx;
 use crate::overlay::{
     Availability, KeyRequest, OverlayHandle, OverlaySpec, Placement, Shared, Visibility,
-    options::{OverlayCapabilities, OverlayCreated, local_rect_with_pointer},
+    options::{OverlayCapabilities, OverlayCreated, local_rect_with_pointer_policy},
 };
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
 use crate::text::TextSystem;
@@ -124,11 +124,13 @@ impl PendingWebOverlay {
             crate::render::cpu_boot::attach_text(&mut core.text.atlas);
             core.set_renderer_kind(crate::RendererKind::Cpu);
         }
+        shared.core.init_pointer_edge(spec.pointer_edge);
         Self(Box::new(TypedInCanvasOverlay {
             name: spec.name,
             shared,
             at,
             options: spec.options,
+            pointer_edge: spec.pointer_edge,
             interactive: spec.interactive,
             level,
             keys,
@@ -183,7 +185,15 @@ pub(super) trait InCanvasOverlay {
     fn keys(&self) -> KeyPolicy;
     fn accepts_pointer(&self, canvas_pos: (f32, f32)) -> bool;
     fn collect_click_through(&self, out: &mut Vec<f32>) -> bool;
-    fn connect(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, env: Env, wake: Waker, live_wake: Waker);
+    fn connect(
+        &mut self,
+        canvas: (f32, f32),
+        pointer: Option<(f32, f32)>,
+        env: Env,
+        wake: Waker,
+        live_wake: Waker,
+        wall_start: crate::time::Instant,
+    );
     fn reposition(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> bool;
     fn drain(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> OverlayDrain;
     fn fire_outside_press(&mut self, button: PointerButton) -> bool;
@@ -199,6 +209,7 @@ struct TypedInCanvasOverlay<T: 'static> {
     shared: Arc<Shared<T>>,
     at: Placement,
     options: OverlayOptions,
+    pointer_edge: crate::PointerEdgePolicy,
     interactive: bool,
     level: OverlayLevel,
     keys: KeyPolicy,
@@ -216,7 +227,13 @@ struct TypedInCanvasOverlay<T: 'static> {
 
 impl<T: 'static> TypedInCanvasOverlay<T> {
     fn sync_rect(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> bool {
-        let next = local_rect_with_pointer(self.at, self.options.placement, canvas, pointer);
+        let next = local_rect_with_pointer_policy(
+            self.at,
+            self.options.placement,
+            canvas,
+            pointer,
+            self.pointer_edge,
+        );
         let next = [next[0], next[1], sanitize_dim(next[2]), sanitize_dim(next[3])];
         let moved = self.rect != next;
         self.rect = next;
@@ -314,6 +331,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         env: Env,
         wake: Waker,
         live_wake: Waker,
+        wall_start: crate::time::Instant,
     ) {
         let _ = self.name;
         let caps = web_overlay_capabilities(self.keys);
@@ -321,6 +339,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         self.shared.core.availability.store(1, Ordering::Release);
         *crate::sync::lock_unpoisoned(&self.shared.core.wake) = Some(wake.clone());
         self.rt.set_live_waker(live_wake);
+        self.rt.core_mut().wall_start = Some(wall_start);
         self.rt.core_mut().set_system_dark(env.system_dark);
         self.rt.set_live_visible(false);
         let _ = self.sync_rect(canvas, pointer, env.scale);
@@ -356,6 +375,10 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         }
         if let Some(placement) = req.placement {
             self.options.placement = placement;
+            geometry_dirty = true;
+        }
+        if let Some(policy) = req.pointer_edge {
+            self.pointer_edge = policy;
             geometry_dirty = true;
         }
         if let Some(edge) = req.edge {

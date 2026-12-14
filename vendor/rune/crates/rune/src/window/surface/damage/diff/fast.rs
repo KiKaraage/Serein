@@ -3,9 +3,10 @@ use crate::render::{Instance, Kind};
 use super::super::RectList;
 use super::super::trim::{FAST_BLOCK, same_block};
 use super::flat_rect::{
-    MAX_SYM_HOLES, SymPair, finalize_with_holes_inline, is_flat_opaque_rect, prefix_layers_safe,
+    MAX_SYM_HOLES, SymPair, finalize_with_holes_inline, is_flat_opaque_rect, middle_layers_safe,
     push_sym_diff_strips, shared_opaque_interior,
 };
+use super::layers::{layer_is_spatial, prefix_has_open_spatial_layer};
 use super::{InlineArea, MANY, Scratch, bounds, hash};
 
 /// Maximum mismatched indices handled on the zero-HashMap same-length fast path before delegating
@@ -17,12 +18,74 @@ const FAST_DIFF_MAX: usize = MANY - 1;
 const FAST_STACK_MAX: usize = 16;
 /// Maximum qualifying opaque `Kind::Rect` candidates scanned per contiguous diff run.
 const MAX_RUN_CANDIDATES: usize = 16;
+/// Early mismatch sample size at which `try_same_len_fast_diff` checks for a uniform rigid shift
+/// on `> MANY` slices so scroll frames bail after 64 probes instead of scanning 1,023 instances.
+const SCROLL_EARLY_BAIL: usize = 64;
+
+/// Returns `true` when at least three-quarters of the sampled mismatched indices share one
+/// non-zero axis-aligned integer translation `(dx, dy)` on a `> MANY` slice.
+fn looks_like_uniform_scroll(old: &[Instance], new: &[Instance], diffs: &[usize]) -> bool {
+    let mut tally = [(0i32, 0i32, 0usize); 4];
+    let threshold = (diffs.len() * 3) / 4;
+    for &i in diffs {
+        let (dx, dy) = (new[i].rect[0] - old[i].rect[0], new[i].rect[1] - old[i].rect[1]);
+        if (dx == 0.0) == (dy == 0.0)
+            || dx.fract() != 0.0
+            || dy.fract() != 0.0
+            || !dx.is_finite()
+            || !dy.is_finite()
+        {
+            continue;
+        }
+        let (idx, idy) = (dx as i32, dy as i32);
+        for slot in &mut tally {
+            if slot.2 == 0 || (slot.0 == idx && slot.1 == idy) {
+                slot.0 = idx;
+                slot.1 = idy;
+                slot.2 += 1;
+                if slot.2 >= threshold {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    false
+}
 
 /// Counts occurrences of `h` in a sorted `(hash, index)` slice.
 #[inline]
 fn sorted_count(sorted: &[(u64, usize)], h: u64) -> usize {
     let lo = sorted.partition_point(|&(x, _)| x < h);
     sorted[lo..].iter().take_while(|&&(x, _)| x == h).count()
+}
+
+/// Returns `true` when `needle` does not appear byte-identically at any unchanged index outside
+/// `diffs` (matching `diff.rs`'s middle-slice uniqueness guard `!new_hashes.contains(&h)` /
+/// `!old_hashes.contains(&h)` so duplicate unchanged instances stay in exact parity).
+fn absent_outside_diffs(slice: &[Instance], diffs: &[usize], needle: &Instance) -> bool {
+    let needle_bytes = bytemuck::bytes_of(needle);
+    let mut cursor = 0usize;
+    for &d in diffs {
+        for inst in &slice[cursor..d] {
+            if inst.params[1] == needle.params[1]
+                && inst.rect == needle.rect
+                && bytemuck::bytes_of(inst) == needle_bytes
+            {
+                return false;
+            }
+        }
+        cursor = d + 1;
+    }
+    for inst in &slice[cursor..] {
+        if inst.params[1] == needle.params[1]
+            && inst.rect == needle.rect
+            && bytemuck::bytes_of(inst) == needle_bytes
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Pairs unique (`+1` / `-1`) same-style opaque `Kind::Rect` instances within one contiguous run
@@ -55,6 +118,7 @@ fn collect_run_pairs(
             if is_unique_old(h)
                 && !out.iter().any(|p| p.old_hash == h)
                 && !old_cands[..old_n].iter().any(|&(_, ch)| ch == h)
+                && absent_outside_diffs(old, diffs, &old[idx])
             {
                 old_cands[old_n] = (idx, h);
                 old_n += 1;
@@ -65,6 +129,7 @@ fn collect_run_pairs(
             if is_unique_new(h)
                 && !out.iter().any(|p| p.new_hash == h)
                 && !new_cands[..new_n].iter().any(|&(_, ch)| ch == h)
+                && absent_outside_diffs(new, diffs, &new[idx])
             {
                 new_cands[new_n] = (idx, h);
                 new_n += 1;
@@ -106,6 +171,16 @@ fn collect_run_pairs(
     }
 }
 
+/// Returns `true` when `old_prefix` underflows or leaves a spatial `Kind::Layer` open across
+/// `old`, or when `old` contains any unchanged spatial `Kind::Layer` that could surround a
+/// changed child and require `expand_changed_layers`.
+fn has_enclosing_or_middle_spatial_layer(old_prefix: &[Instance], old: &[Instance]) -> bool {
+    prefix_has_open_spatial_layer(old_prefix)
+        || old
+            .iter()
+            .any(|inst| inst.kind() == Some(Kind::Layer) && layer_is_spatial(inst))
+}
+
 /// Zero-HashMap fast path for equal-length trimmed slices `old` and `new`.
 ///
 /// When `old.len() == new.len()`, byte-identical indices contribute `+1 - 1 = 0` to multiset counts
@@ -116,7 +191,9 @@ fn collect_run_pairs(
 /// Returns `None` (delegating cleanly to the general multiset diff) whenever:
 /// - mismatched indices reach `FAST_DIFF_MAX`,
 /// - any mismatched entry is `Kind::Layer` or `Kind::LayerEnd` (which can alter enclosing layer
-///   stacks or require full-scope expansion), or
+///   stacks or require full-scope expansion),
+/// - `old_prefix` leaves an open spatial layer (or underflows) or `old` contains an unchanged
+///   spatial `Kind::Layer` (which requires `expand_changed_layers` for changed children), or
 /// - any hash in the mismatched subset cancels to net count `0` (e.g. swaps `[A, B] -> [B, A]` or
 ///   moves across unchanged middle items that require the full order check).
 pub(super) fn try_same_len_fast_diff(
@@ -125,6 +202,7 @@ pub(super) fn try_same_len_fast_diff(
     new: &[Instance],
     size: (u32, u32),
     s: &mut Scratch,
+    most_pct: u32,
 ) -> Option<(InlineArea, usize)> {
     debug_assert_eq!(old.len(), new.len());
     s.diffs.clear();
@@ -146,6 +224,12 @@ pub(super) fn try_same_len_fast_diff(
                     return None;
                 }
                 s.diffs.push(i);
+                if s.diffs.len() == SCROLL_EARLY_BAIL
+                    && old.len() > MANY
+                    && looks_like_uniform_scroll(old, new, &s.diffs)
+                {
+                    return None;
+                }
             }
         }
         offset = chunk_end;
@@ -154,17 +238,18 @@ pub(super) fn try_same_len_fast_diff(
     if m == 0 {
         return Some((InlineArea::Rects(RectList::new()), 0));
     }
+    if has_enclosing_or_middle_spatial_layer(old_prefix, old) {
+        return None;
+    }
     s.each.clear();
     s.sym_holes.clear();
     s.sym_pairs.clear();
     let has_flat_cand = s.diffs.iter().any(|&i| is_flat_opaque_rect(&old[i]))
         && s.diffs.iter().any(|&i| is_flat_opaque_rect(&new[i]));
-    // Match `diff.rs`'s `!has_layer && prefix_layers_safe` guard across the entire middle slice so
-    // unchanged layer markers (including non-in-place blurred/turned layers) disable pairing
-    // identically on both fast and general paths.
-    let allow_sym = has_flat_cand
-        && !old.iter().any(|i| matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd)))
-        && prefix_layers_safe(old_prefix);
+    // Lines 143-147 already rejected any mismatched `Kind::Layer | Kind::LayerEnd` index, so
+    // every layer marker in `old` and `new` is unchanged (`layer_markers_unchanged == true`).
+    // Mirror `diff.rs`'s `middle_layers_safe` guard for exact fast/general parity.
+    let allow_sym = has_flat_cand && middle_layers_safe(old_prefix, old, new, true);
     if m <= FAST_STACK_MAX {
         let mut old_h = [0u64; FAST_STACK_MAX];
         let mut new_h = [0u64; FAST_STACK_MAX];
@@ -351,5 +436,10 @@ pub(super) fn try_same_len_fast_diff(
         }
     }
     let used = m.max(s.each.len());
-    Some((finalize_with_holes_inline(&mut s.each, &s.sym_holes, size), used))
+    let area = if s.sym_holes.is_empty() {
+        super::finalize_each_inline_with_most(&mut s.each, size, most_pct)
+    } else {
+        finalize_with_holes_inline(&mut s.each, &s.sym_holes, size)
+    };
+    Some((area, used))
 }

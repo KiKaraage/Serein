@@ -60,7 +60,7 @@ fn base_stamp(
         atlas_resets: 2,
         atlas_binding_gen: 5,
         atlas_page_count: 1,
-        atlas_content_gen: 9,
+        atlas_structural_gen: 9,
         lcd_frame: false,
         text_emit_key: 0xABCD_1234,
         image_epoch: 4,
@@ -81,7 +81,7 @@ fn base_stamp(
         unsubmitted_flush: false,
         host_lost: false,
         atlas_reset_or_rebound: false,
-        atlas_gen_before: 9,
+        atlas_structural_gen_before: 9,
         atlas_resets: 2,
         atlas_binding_gen: 5,
         atlas_page_count: 1,
@@ -202,8 +202,8 @@ fn diff_shadow_with_prefix_matches_full_diff_across_block_alignments_and_length_
         assert_eq!(spans_grow_fast, vec![(base.len(), 2)]);
         assert!(same(&held_grow_fast, &held_grow_ref));
         assert_eq!(
-            cmp_grow_fast, 2,
-            "skipping entire shared prefix compares only the 2 appended tail slots in write_shadow_span"
+            cmp_grow_fast, 0,
+            "skipping entire shared prefix runs zero same() comparisons when !same_len already sets all outcome flags"
         );
 
         // Case C: stream shrank with unchanged prefix.
@@ -451,10 +451,10 @@ fn validate_prefix_proof_fails_closed_on_every_invariant_violation() {
     // 5. Glyph atlas & image atlas epoch bumps.
     for mutate in [
         |e: &mut PrefixEnv| e.atlas_reset_or_rebound = true,
-        |e: &mut PrefixEnv| e.atlas_gen_before += 1,
+        |e: &mut PrefixEnv| e.atlas_structural_gen_before += 1,
         |e: &mut PrefixEnv| e.atlas_resets += 1,
         |e: &mut PrefixEnv| e.atlas_binding_gen += 1,
-        |e: &mut PrefixEnv| e.atlas_page_count += 1,
+        |e: &mut PrefixEnv| e.atlas_page_count -= 1,
         |e: &mut PrefixEnv| e.lcd_frame = true,
     ] {
         let mut e = env;

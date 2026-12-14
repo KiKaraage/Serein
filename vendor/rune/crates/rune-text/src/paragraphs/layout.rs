@@ -86,7 +86,7 @@ impl TextSystem {
         let key = hash::mix_line_layouts(hash::mix_code_block(hash::break_key(whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented), trimmed_ll) ^ pretty_bit;
         let g = self.generation;
         if let Some(e) = self.paragraphs.get_mut(&key) {
-            e.used = g;
+            e.touch(g);
             let cached = &e.value;
             let want_disjoint = if effective_proof.is_sorted_disjoint() {
                 true
@@ -100,7 +100,7 @@ impl TextSystem {
                 return TextLayout::Paragraphs(cached.clone());
             }
             let updated = Rc::new(cached.with_span_proof(want_disjoint, want_proof));
-            e.value = updated.clone();
+            self.paragraphs.replace_value(&key, updated.clone());
             return TextLayout::Paragraphs(updated);
         }
         let same_ll = |p: &ParagraphLayout| crate::layout::indent::same_line_layouts(&p.line_layouts, trimmed_ll);
@@ -154,13 +154,16 @@ impl TextSystem {
         let edited = tail.first().map_or(content.len(), |t| t.0).saturating_sub(at);
         // A min-content measure of a text whose lines wait keys an edit's lines into runs too,
         // however few: none of them is shown, and its run held them as one record.
-        let measuring = prev.is_some_and(|p| p.waiting()) && max_width.is_some_and(|m| m < style.line_px() * scale);
+        let measuring = prev.is_some_and(|p| p.waiting()) && max_width == Some(0.0) && !spec.wrap_anywhere;
         let can_defer = no_pills_or_blocks && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
             && align == Alignment::Start && start_flow == Flow::Ltr && forced != Some(Flow::Rtl)));
-        let ascii = (can_defer && (measuring || edited > LAZY_MIN * 8 && count_newlines(&bytes[at..at + edited]) > LAZY_MIN))
+        let ascii = (can_defer && (measuring || edited > LAZY_MIN && count_newlines(&bytes[at..at + edited]) >= LAZY_MIN))
             .then(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)).flatten()
             .filter(|a| !spec.by_line || a.fixed_pitch);
-        let (eager_s, eager_e) = if spec.by_line { (48, 48) } else { (EAGER_START, EAGER_END) };
+        // Read-only `by_line` blocks keep only the final line eager (for streaming `stream_height_lag`),
+        // deferring all earlier eligible ASCII lines until `fill_visible_by_line` shapes visible rows;
+        // editable inputs keep `(EAGER_START, EAGER_END)` because `fill_visible_by_line` skips inputs.
+        let (eager_s, eager_e) = if spec.by_line && !input { (0, 1) } else { (EAGER_START, EAGER_END) };
         let runs = ascii.as_deref().map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e) });
         match tail.first().map(|t| t.0) {
             Some(t) => {
@@ -331,9 +334,10 @@ impl TextSystem {
                         }
                         found_li
                     };
-                    widget_lines.push((li, w));
-                    if li < last_li {
-                        let gap_px = f64::from(w.height) * f64::from(scale);
+                    let wh = if w.height.is_finite() && w.height > 0.0 { w.height } else { 0.0 };
+                    widget_lines.push((li, LineWidgetRun { height: wh, ..w }));
+                    if li < last_li && wh > 0.0 {
+                        let gap_px = f64::from(wh) * f64::from(scale);
                         total_interior_gap += gap_px;
                         if let Some(last) = interior_gaps.last_mut().filter(|(prev_li, _)| *prev_li == li) {
                             last.1 += gap_px;
@@ -359,7 +363,7 @@ impl TextSystem {
                 (height, widths) = (base_h + total_interior_gap as f32, [layout.width(), layout.full_width()]);
             }
             let py = if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 };
-            if !interior_gaps.is_empty() {
+            if !widget_lines.is_empty() {
                 let mut prev_li = usize::MAX;
                 let mut wy = 0.0f32;
                 for &(li, w) in &widget_lines {

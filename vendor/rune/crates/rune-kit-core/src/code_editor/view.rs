@@ -14,7 +14,9 @@ use super::anchor::{CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot};
 use super::brackets::find_matching_bracket;
 use super::edit::{EditOptions, handle_code_key};
 use super::fold::{FoldMap, resolve_line_starts};
-use super::gutter::{GutterCaches, GutterOptions, GutterPlan, active_line_bg, build_gutter, gutter_caches_slot};
+use super::gutter::{
+    EditorGutterSelect, GutterCaches, GutterOptions, GutterPlan, active_line_bg, build_gutter, gutter_caches_slot,
+};
 use super::{CodeEditor, CodeSurfaceOpts};
 use crate::controls::text_input::{editor_input, field_shell, name_field};
 use crate::syntax::hash_of;
@@ -189,6 +191,7 @@ impl CodeEditor {
             .spellcheck(self.spellcheck)
             .text_substitutions(rune::TextSubstitutions::NONE)
             .trailing_space_on_double_click(self.trailing_space_on_double_click)
+            .multi_caret_click(self.multi_caret_click)
             .invalid(self.invalid)
             .read_only(self.read_only);
         field = name_field(
@@ -240,6 +243,12 @@ impl CodeEditor {
         if !text_highlights.is_empty() {
             field = field.text_highlights(text_highlights);
         }
+
+        let gutter_select = if !disabled && self.gutter_line_selection {
+            self.lens.clone().map(|lens| EditorGutterSelect { lens, on_selection: self.on_selection.clone() })
+        } else {
+            None
+        };
 
         // Attach interactive handlers when enabled.
         if !disabled {
@@ -305,7 +314,7 @@ impl CodeEditor {
             &self.surface,
             SurfaceBody {
                 code_el: field,
-                plan: &plan,
+                plan,
                 style,
                 pad_x,
                 pad_y,
@@ -313,6 +322,7 @@ impl CodeEditor {
                 wrap: self.wrap,
                 active_bg: (self.highlight_active_line && !disabled).then(|| active_line_bg(k)),
                 stretch_body: false,
+                editor_select: gutter_select,
                 disabled,
             },
         );
@@ -360,9 +370,9 @@ pub(super) fn attach_layout_observer(
 
 /// Inputs for assembling the shared code pane, optional line-number gutter, horizontal scroll
 /// container, and vertical scroll viewport.
-pub(super) struct SurfaceBody<'a> {
+pub(super) struct SurfaceBody {
     pub(super) code_el: El,
-    pub(super) plan: &'a GutterPlan,
+    pub(super) plan: GutterPlan,
     pub(super) style: TextStyle,
     pub(super) pad_x: f32,
     pub(super) pad_y: f32,
@@ -370,12 +380,13 @@ pub(super) struct SurfaceBody<'a> {
     pub(super) wrap: bool,
     pub(super) active_bg: Option<Color>,
     pub(super) stretch_body: bool,
+    pub(super) editor_select: Option<EditorGutterSelect>,
     pub(super) disabled: bool,
 }
 
 /// Builds the shared code pane (with optional active-line band), optional horizontal scroll
 /// viewport, optional line-number gutter, and vertical scroll wrapper.
-pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: SurfaceBody<'_>) -> El {
+pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: SurfaceBody) -> El {
     let mut code_pane = col().key("code-pane").dir(Direction::Ltr).py(b.pad_y).px(b.pad_x);
     if !b.wrap && surface.internal_scroll {
         code_pane = code_pane.w_full();
@@ -417,6 +428,8 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
             b.active_bg,
             surface.on_fold_toggle.as_ref(),
             surface.fold_labels.as_ref(),
+            surface.on_gutter_press.as_ref(),
+            b.editor_select,
             b.disabled,
         ));
     }

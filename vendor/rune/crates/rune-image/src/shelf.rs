@@ -35,7 +35,7 @@ mod pending;
 mod tail;
 
 pub(crate) use bands::{ShelfShrinkEffect, ShelfShrinkEvent, ShelfShrinkState, Shelves};
-pub(crate) use pending::{DeferredGpuOnlyRelease, PendingData, PendingWrite};
+pub(crate) use pending::{DeferredGpuOnlyRelease, DeferredGpuOnlyTarget, PendingData, PendingWrite};
 pub use tail::{SharedTailPageRef, TailPageMeta, TailShelfAllocator, tail_page_dimensions, tail_page_logical_bytes};
 
 /// Maximum distinct dirty atlas rectangles tracked per page before conservatively falling back
@@ -64,6 +64,10 @@ pub struct ImagePage {
     pub(crate) resized: bool,
     /// Whether this page's current live slots have been uploaded to a GPU texture.
     pub(crate) gpu_uploaded: bool,
+    /// Whether this page has a pre-uploaded GPU texture (standalone, block, or shared tail) waiting
+    /// to be adopted by the renderer with `dirty == None`, so partial-damage planning still
+    /// invalidates quads sampling this page.
+    pub(crate) pending_adopt: bool,
     /// Dedup flag indicating this page index is already queued in `ImageAtlas::dirty_pages`.
     pub(crate) dirty_queued: bool,
     /// `with_gpu_only(true)` decoded buffers copied into `self.data` while in `Backing::Cpu`
@@ -105,6 +109,8 @@ pub struct ImagePage {
     pub(crate) source_live: Option<std::sync::Weak<crate::pixels::FrameInner>>,
     /// Latest `Slot::upload_rev` for standalone/block single-slot pages (O(1) slot-tag sync).
     pub(crate) source_upload_rev: u64,
+    /// True once `free_rect` has freed any slot on this shelf page since creation/reset.
+    pub(crate) has_freed_since_reset: bool,
 }
 
 impl ImagePage {
@@ -305,6 +311,7 @@ impl ImagePage {
             full_upload: true,
             resized: false,
             gpu_uploaded: false,
+            pending_adopt: false,
             dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
@@ -322,6 +329,7 @@ impl ImagePage {
             shared_tail: None,
             source_live: None,
             source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 
@@ -342,6 +350,7 @@ impl ImagePage {
             full_upload: true,
             resized: false,
             gpu_uploaded: false,
+            pending_adopt: false,
             dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
@@ -359,6 +368,7 @@ impl ImagePage {
             shared_tail: None,
             source_live: None,
             source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 
@@ -382,6 +392,7 @@ impl ImagePage {
             full_upload: !pre_uploaded,
             resized: false,
             gpu_uploaded: pre_uploaded,
+            pending_adopt: pre_uploaded,
             dirty_queued: false,
             deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
@@ -399,6 +410,7 @@ impl ImagePage {
             shared_tail: None,
             source_live: None,
             source_upload_rev: 0,
+            has_freed_since_reset: false,
         }
     }
 
@@ -480,35 +492,40 @@ impl ImagePage {
         self.bump_content_gen();
     }
 
+    pub(crate) fn record_deferred_gpu_only(&mut self, slot: [u32; 4], target: DeferredGpuOnlyTarget) {
+        let [x, y, w, h] = slot;
+        self.deferred_gpu_only_releases.retain(|e| {
+            e.is_alive() && (e.uploaded || !(e.x == x && e.y == y && e.w == w))
+        });
+        self.deferred_gpu_only_releases.push(DeferredGpuOnlyRelease {
+            x, y, w, h, uploaded: false, target,
+        });
+    }
+
     pub(crate) fn record_cpu_gpu_only_write(
         &mut self,
         slot: [u32; 4],
         handle: &std::sync::Arc<crate::GpuOnlyImage>,
         decoded: &std::sync::Arc<crate::Decoded>,
     ) {
-        let [x, y, w, h] = slot;
-        self.deferred_gpu_only_releases.retain(|e| {
-            e.decoded.strong_count() > 0 && (e.uploaded || !(e.x == x && e.y == y && e.w == w))
-        });
-        self.deferred_gpu_only_releases.push(DeferredGpuOnlyRelease {
-            x,
-            y,
-            w,
-            h,
-            uploaded: false,
+        self.record_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Decoded {
             handle: std::sync::Arc::clone(handle),
             decoded: std::sync::Arc::downgrade(decoded),
         });
     }
 
+    pub(crate) fn record_cpu_gpu_only_pixels_write(
+        &mut self,
+        slot: [u32; 4],
+        bytes: &std::sync::Arc<crate::pixels::GpuOnlyRgbaBytes>,
+    ) {
+        self.record_deferred_gpu_only(slot, DeferredGpuOnlyTarget::Pixels(std::sync::Arc::downgrade(bytes)));
+    }
+
     pub(crate) fn mark_deferred_gpu_only_uploaded(&mut self, y0: u32, y1: u32) {
         self.deferred_gpu_only_releases.retain_mut(|e| {
-            if e.decoded.strong_count() == 0 {
-                return false;
-            }
-            if e.y >= y0 && e.y.saturating_add(e.h) <= y1 {
-                e.uploaded = true;
-            }
+            if !e.is_alive() { return false; }
+            if e.y >= y0 && e.y.saturating_add(e.h) <= y1 { e.uploaded = true; }
             true
         });
     }
@@ -517,7 +534,7 @@ impl ImagePage {
         let height = self.height;
         self.deferred_gpu_only_releases.retain_mut(|e| {
             e.uploaded = false;
-            e.decoded.strong_count() > 0 && e.y.saturating_add(e.h) <= height
+            e.is_alive() && e.y.saturating_add(e.h) <= height
         });
     }
 
@@ -533,6 +550,7 @@ impl ImagePage {
                     None => self.shelves.free(self.is_shelf(), x, y, w),
                 }
             }
+            self.has_freed_since_reset = true;
             self.pending.retain(|p| !p.same_slot(x, y, w));
             self.deferred_gpu_only_releases
                 .retain(|e| e.uploaded || !(e.x == x && e.y == y && e.w == w));
@@ -548,6 +566,7 @@ impl ImagePage {
 
     pub(crate) fn reset_shelves(&mut self) {
         self.shelves.reset();
+        self.has_freed_since_reset = false;
         self.pending.clear();
         self.gpu_uploaded = false;
         self.deferred_gpu_only_releases.clear();
@@ -563,6 +582,7 @@ impl ImagePage {
         self.full_upload = false;
         self.resized = false;
         self.gpu_uploaded = false;
+        self.pending_adopt = false;
         self.deferred_gpu_only_releases = Vec::new();
         self.pending = Vec::new();
         self.dirty_rects = Vec::new();
@@ -575,6 +595,7 @@ impl ImagePage {
         self.shared_tail = None;
         self.source_live = None;
         self.source_upload_rev = 0;
+        self.has_freed_since_reset = false;
         self.bump_content_gen();
     }
 

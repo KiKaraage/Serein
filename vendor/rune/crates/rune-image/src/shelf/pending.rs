@@ -61,6 +61,9 @@ pub(crate) struct PendingWrite {
     pub(crate) slot_h: u32,
     pub(crate) level: usize,
     pub(crate) frame: usize,
+    /// True when this write targets freshly allocated virgin shelf texels never sampled by any
+    /// prior GPU frame, allowing direct `replaceRegion` without waiting or rotating.
+    pub(crate) disjoint: bool,
     pub(crate) data: PendingData,
 }
 
@@ -74,14 +77,33 @@ impl PendingWrite {
     }
 }
 
-/// A `with_gpu_only(true)` decode copied into [`super::ImagePage::data`] for a specific slot while
-/// in `Backing::Cpu`, tracked until that slot's rows are uploaded and `release_cpu_pages()` runs.
+/// Target buffer recorded for deferred CPU release after a `Backing::Cpu` upload drains and
+/// `ImageAtlas::release_cpu_pages()` commits the transition to `Backing::Gpu`.
+pub(crate) enum DeferredGpuOnlyTarget {
+    Decoded {
+        handle: std::sync::Arc<crate::GpuOnlyImage>,
+        decoded: std::sync::Weak<crate::Decoded>,
+    },
+    Pixels(std::sync::Weak<crate::pixels::GpuOnlyRgbaBytes>),
+}
+
+/// A `gpu_only` buffer copied into [`super::ImagePage::data`] for a specific slot while in
+/// `Backing::Cpu`, tracked until that slot's rows are uploaded and `release_cpu_pages()` runs.
 pub(crate) struct DeferredGpuOnlyRelease {
     pub(crate) x: u32,
     pub(crate) y: u32,
     pub(crate) w: u32,
     pub(crate) h: u32,
     pub(crate) uploaded: bool,
-    pub(crate) handle: std::sync::Arc<crate::GpuOnlyImage>,
-    pub(crate) decoded: std::sync::Weak<crate::Decoded>,
+    pub(crate) target: DeferredGpuOnlyTarget,
+}
+
+impl DeferredGpuOnlyRelease {
+    #[inline]
+    pub(crate) fn is_alive(&self) -> bool {
+        match &self.target {
+            DeferredGpuOnlyTarget::Decoded { decoded, .. } => decoded.strong_count() > 0,
+            DeferredGpuOnlyTarget::Pixels(bytes) => bytes.strong_count() > 0,
+        }
+    }
 }

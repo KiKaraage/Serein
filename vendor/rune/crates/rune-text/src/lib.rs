@@ -4,7 +4,7 @@
 //! atlas. Apps normally reach this crate through `rune::text`.
 //!
 //! Invariants: layouts are in device pixels; every layout is cached by a 64-bit hash of
-//! (text, spans, style, scale, width), kept for two commits unused and then while a budget of
+//! (text, spans, style, scale, width), kept for the current commit and then while a budget of
 //! stale layouts lasts (`STALE_BYTES`), least recently used out first; a width not cached re-breaks
 //! a cached layout of the same text and style rather than shaping it again; glyph keys include
 //! the run's variation coordinates, so one variable font serves every weight.
@@ -119,6 +119,8 @@ pub use fonts::family_features::set_family_features;
 pub use fonts::full_faces;
 pub use fonts::full_faces::add_font;
 pub use fonts::full_faces::add_static_font;
+#[doc(hidden)]
+pub use fonts::language::ThreadLanguageGuard;
 pub use fonts::language::set_language;
 pub use fonts::lazy_pua::register_lazy_pua_fonts;
 #[doc(hidden)]
@@ -217,7 +219,11 @@ pub use layout::decorations::Deco;
 pub use layout::decorations::DecoPattern;
 #[doc(hidden)]
 pub use layout::decorations::PaintedDeco;
+#[doc(hidden)]
+pub use layout::decorations::PaintedDecoKind;
 pub use layout::decorations::SPAN_RADIUS;
+#[doc(hidden)]
+pub use layout::decorations::wrapped_edge_pads;
 #[doc(hidden)]
 pub use layout::hash::byte_ordered;
 #[doc(hidden)]
@@ -294,6 +300,7 @@ pub use layout::span::InlineBox;
 #[doc(hidden)]
 pub use layout::span::InlineBoxRun;
 pub use layout::span::LineHeightMode;
+pub use layout::span::LineWidgetHeight;
 #[doc(hidden)]
 pub use layout::span::LineWidgetRun;
 pub use layout::span::Link;
@@ -451,7 +458,6 @@ use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, Icon
 use atlas::MAX_STEADY_PAGES;
 use atlas::{glyph_cache, glyph_emit};
 use atlas::glyph_emit::Face;
-use fonts::default_fonts::DEFAULT_FONTS;
 use fonts::hidden_axes::hidden_axes;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use fonts::platform_face;
@@ -486,8 +492,8 @@ pub struct TextSystem {
     layout_cx_scratch: layout::cache::LayoutCxScratch,
     layouts: Cache<Rc<Layout<Ink>>>,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
-    /// glyphs a new width re-breaks instead of shaping the text again.
-    shapes: FxHashMap<u64, u64>,
+    /// glyphs a new width re-breaks instead of shaping the text again. Backed by `CACHES_GAUGE`.
+    shapes: layout::cache::ShapeIndex,
     /// Shapings whose text was edited this commit (see [`Self::supersede`]).
     superseded: FxHashSet<u64>,
     elisions: Cache<CachedElision>,

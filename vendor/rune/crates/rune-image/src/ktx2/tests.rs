@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::*;
 use crate::pixels::ImageAtlas;
 use crate::place::ImageFilter;
-use crate::{BlockFormat, Blocks, ColorGamut, ImageCache, ImageLimits, probe_raster};
+use crate::{BlockFormat, Blocks, ColorGamut, ImageCache, ImageLimits, RasterFormat, probe_raster, probe_raster_with_format};
 
 /// Encodes one 16-byte ASTC 2D void-extent block (constant colour across the block).
 pub(super) fn astc_void_extent(rgba: [u8; 4], srgb: bool) -> [u8; 16] {
@@ -445,8 +445,10 @@ fn software_astc_bc7_and_zstd_decoders_verify() {
         assert_eq!(*px, [12, 180, 240, 200]);
     }
     let (ktx, _) = build_ktx2(164, 6, 5, &[astc_blk.to_vec()], true, 1, 2, false, None);
-    let info = probe_raster(&ktx, ImageLimits::new()).unwrap();
+    let (info, format) = probe_raster_with_format(&ktx, ImageLimits::new()).unwrap();
     assert_eq!(info.encoded_size, [6, 5]);
+    assert_eq!(format, RasterFormat::Ktx2);
+    assert_eq!(probe_raster(&ktx, ImageLimits::new()), Ok(info));
 
     // Zstd compressed block with predefined FSE sequences + match copy (RLE-like repeat) + checksum.
     let mut sample = Vec::new();
@@ -615,27 +617,35 @@ fn ktx2_file_scaled_identity_by_level_deduplicates_widths() {
     let limits = ImageLimits::new().with_gpu_only(true);
 
     // Cold concurrent requests across 20 distinct widths (400..=512 px) WITHOUT waiting in
-    // between MUST converge on the exact same Image and decode once!
+    // between perform ZERO UI-thread filesystem I/O (#6559) and coalesce pre-body on workers so
+    // the KTX2 body decodes ONCE!
+    let _ = crate::take_fs_ops_on_current_thread();
+    let body_before = super::ktx2_body_decodes_for_path(&path);
     let mut held = Vec::with_capacity(20);
     for step in 0..20u32 {
         let px = 400.0 + (step as f32) * (112.0 / 19.0);
         held.push(cache.file_scaled_with_limits(&path, px * 0.5, 2.0, limits));
     }
-    let first = held[0].clone();
-    for (step, img) in held.iter().enumerate() {
-        assert_eq!(
-            img.id(),
-            first.id(),
-            "cold request step {step} must share level-0 Image identity before decode finishes"
-        );
-        assert_eq!(img.pixels().id, first.pixels().id);
+    assert_eq!(
+        crate::take_fs_ops_on_current_thread(),
+        0,
+        "20 cold concurrent file_scaled calls must perform 0 UI-thread fs syscalls"
+    );
+    for img in &held {
+        assert_eq!(img.wait(), Ok([512, 341]));
     }
-    assert_eq!(first.wait(), Ok([512, 341]));
+    assert_eq!(
+        super::ktx2_body_decodes_for_path(&path) - body_before,
+        1,
+        "20 concurrent cold widths sharing start_level 0 must decode the KTX2 body ONCE"
+    );
 
-    // Resizing into level 1 (129..=256 px) loads level 1 ONCE and shares it across widths in that range.
+    // Resizing into level 1 (129..=256 px) hits the warm RAM KTX2 header with 0 UI-thread fs ops,
+    // loads level 1 ONCE, and shares the exact same Image identity across widths in that range.
     let lv1_a = cache.file_scaled_with_limits(&path, 128.0, 2.0, limits);
+    assert_eq!(crate::take_fs_ops_on_current_thread(), 0);
     assert_eq!(lv1_a.wait(), Ok([256, 170]));
-    assert_ne!(lv1_a.id(), first.id());
+    assert!(held.iter().all(|h| h.id() != lv1_a.id()));
     for px in [250.0f32, 220.0, 180.0, 140.0] {
         let lv1_b = cache.file_scaled_with_limits(&path, px * 0.5, 2.0, limits);
         assert_eq!(
@@ -646,14 +656,21 @@ fn ktx2_file_scaled_identity_by_level_deduplicates_widths() {
         assert_eq!(lv1_b.pixels().id, lv1_a.pixels().id);
     }
 
-    // Dropping level 1 while level 0 is still alive MUST retain the cached KTX2 header so a
-    // subsequent level-0 width still deduplicates to `first`!
+    // Dropping level 1 AND keeping only the last follower from level 0 MUST retain both the
+    // cached KTX2 header and the canonical level-0 entry so a subsequent level-0 width still
+    // deduplicates with 0 extra body decodes!
     drop(lv1_a);
-    let still_lv0 = cache.file_scaled_with_limits(&path, 230.0, 2.0, limits);
-    assert_eq!(still_lv0.id(), first.id());
-    assert_eq!(still_lv0.pixels().id, first.pixels().id);
-
-    drop(still_lv0);
+    let last_follower = held.pop().unwrap();
     drop(held);
+    let body_mid = super::ktx2_body_decodes_for_path(&path);
+    let still_lv0 = cache.file_scaled_with_limits(&path, 230.0, 2.0, limits);
+    assert_eq!(still_lv0.wait(), Ok([512, 341]));
+    assert_eq!(
+        super::ktx2_body_decodes_for_path(&path),
+        body_mid,
+        "warm level-0 width while a follower stays alive must not re-decode the KTX2 body"
+    );
+    drop(last_follower);
+    drop(still_lv0);
     std::fs::remove_dir_all(&dir).ok();
 }

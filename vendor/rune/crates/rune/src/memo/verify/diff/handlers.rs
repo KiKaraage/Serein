@@ -176,6 +176,8 @@ pub(super) fn diff_input(
         || ia.reveal_caret_on_focus != ib.reveal_caret_on_focus
         || ia.select_all_on_focus != ib.select_all_on_focus
         || ia.drag_selection != ib.drag_selection
+        || ia.accepts_text_drop != ib.accepts_text_drop
+        || ia.multi_caret_click != ib.multi_caret_click
         || ia.read_only != ib.read_only
         || ia.local_only != ib.local_only
         || ia.selection_style != ib.selection_style
@@ -237,10 +239,12 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         opacity_motion,
         lead,
         animated_changes,
+        unmirrored,
+        width_leads,
         instant_entrances,
         option_as_alt,
         ime_purpose,
-        window_resize,
+        window_drag_cold,
         transition_motion,
         transition_opacity_motion,
         enter_in_instant,
@@ -255,6 +259,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         virtual_grid_full_rows,
         virtual_rows: _,
         virtual_rows_version,
+        virtual_rows_prefix_version,
         virtual_rows_append_only,
         virtual_selection_skip_eager,
         virtual_overscan,
@@ -297,7 +302,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.loop_times == *loop_times
         && a.trace_name == *trace_name
         && a.trace_namespace == *trace_namespace
-        && opt_f32_eq(a.ride_bottom, *ride_bottom)
+        && a.ride_bottom == *ride_bottom
         && a.above == *above
         && a.above_boundary == *above_boundary
         && a.span_y_of == *span_y_of
@@ -305,10 +310,12 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && opt_box_eq(&a.opacity_motion, opacity_motion)
         && a.lead == *lead
         && a.animated_changes == *animated_changes
+        && a.unmirrored == *unmirrored
+        && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
-        && a.window_resize == *window_resize
+        && a.window_drag_cold == *window_drag_cold
         && opt_box_eq(&a.transition_motion, transition_motion)
         && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
@@ -322,6 +329,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.virtual_grid == *virtual_grid
         && a.virtual_grid_full_rows == *virtual_grid_full_rows
         && a.virtual_rows_version == *virtual_rows_version
+        && a.virtual_rows_prefix_version == *virtual_rows_prefix_version
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan
@@ -423,6 +431,7 @@ fn diff_handlers_rare(
         hover_delay,
         hover_tracks_bounds,
         wheel_passes_below,
+        secondary_repost,
         on_pointer_move,
         pointer_lock,
         gestures,
@@ -436,6 +445,7 @@ fn diff_handlers_rare(
         edge_drags,
         long_press,
         system_context_menu,
+        selection_menu,
         keymap,
         control_click_presses,
         on_drag_start,
@@ -474,6 +484,7 @@ fn diff_handlers_rare(
         && a.hover_delay == *hover_delay
         && a.hover_tracks_bounds == *hover_tracks_bounds
         && a.wheel_passes_below == *wheel_passes_below
+        && a.secondary_repost == *secondary_repost
         && a.drag_threshold == *drag_threshold
         && opt_f32_eq(a.click_slop, *click_slop)
         && a.touch_at_once == *touch_at_once
@@ -531,6 +542,13 @@ fn diff_handlers_rare(
         }
         && a.gestures.as_ref().map(|g| &g.buttons) == gestures.as_ref().map(|g| &g.buttons)
         && a.app_drag.as_ref().map(|d| &d.preview) == app_drag.as_ref().map(|d| &d.preview)
+        && match (&a.long_press, long_press) {
+            (Some(la), Some(lb)) => {
+                la.delay.map(f64::to_bits) == lb.delay.map(f64::to_bits)
+                    && la.pointer_kinds == lb.pointer_kinds
+            }
+            _ => true,
+        }
         && match (&a.app_drop, app_drop) {
             (None, None) => true,
             (Some(da), Some(db)) => da.drops.same_shape(&db.drops),
@@ -563,6 +581,7 @@ fn diff_handlers_rare(
         && a.edge_drags.is_some() == edge_drags.is_some()
         && a.long_press.is_some() == long_press.is_some()
         && a.system_context_menu.is_some() == system_context_menu.is_some()
+        && a.selection_menu.is_some() == selection_menu.is_some()
         && a.keymap.is_some() == keymap.is_some()
         && a.on_drag_start.is_some() == on_drag_start.is_some()
         && a.on_drag_end.is_some() == on_drag_end.is_some()

@@ -110,6 +110,7 @@ mod live {
         pub(in crate::window) visible: bool,
         pub(in crate::window) launcher: bool,
         pub(in crate::window) focus: bool,
+        pub(in crate::window) a11y_start: native::A11yStart,
     }
 
     /// Owned resources returned to `Host::try_create` if `Frames::new_macos` cannot attach a layer.
@@ -117,7 +118,6 @@ mod live {
         Arc<Window>,
         Option<crate::a11y::Adapter>,
         Option<crate::platform::macos::Panel>,
-        Option<crate::platform::macos::drop::DropTarget>,
     );
 
     /// Whether `host` should open its macOS window on `CpuPainter` instead of Metal.
@@ -148,10 +148,9 @@ mod live {
             window: Arc<Window>,
             a11y: Option<crate::a11y::Adapter>,
             panel: Option<crate::platform::macos::Panel>,
-            drop_target: Option<crate::platform::macos::drop::DropTarget>,
             stage: OpenStage,
         ) -> Result<(), CpuOpenRejected> {
-            let OpenStage { built, visible, launcher, focus } = stage;
+            let OpenStage { built, visible, launcher, focus, a11y_start } = stage;
             let phys = window.inner_size();
             let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
             let scale = window.scale_factor() as f32;
@@ -162,7 +161,7 @@ mod live {
                 self.macos_window.color_space,
                 self.resize_anchor,
             ) else {
-                return Err((window, a11y, panel, drop_target));
+                return Err((window, a11y, panel));
             };
             let has_alpha = frames.has_alpha();
             crate::platform::macos::window_shape::apply_corners(
@@ -220,10 +219,12 @@ mod live {
                 launch_drawables: LaunchDrawables::Steady,
                 hidden_drawable: HiddenDrawable::Full,
                 copy_src: crate::window::MetalCopySrc::FramebufferOnly,
+                metal_alpha: crate::window::MetalAlpha::Opaque,
                 slot_wake,
                 mode: SurfaceMode::Cpu(cpu),
+                a11y_start,
                 _spot: crate::platform::macos::traffic_lights::Spot::new(&window),
-                _drop: drop_target,
+                _drop: None,
                 _miniaturize: miniaturize_observer,
             };
             let init = CpuWinInit {
@@ -238,7 +239,10 @@ mod live {
             self.sync_window_opacity_on_create();
             self.apply_placement(event_loop);
             if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
-            if !self.announce_created(false) { return Ok(()); }
+            if !self.announce_created(false) {
+                self.finish_macos_post_frame_setup();
+                return Ok(());
+            }
             self.first_frame_after_create(event_loop, visible, launcher);
             Ok(())
         }
@@ -350,6 +354,12 @@ mod live {
             let rt = host.app.rt_mut();
             let Some(cpu) = l.native.mode.cpu() else { return RenderPrep::Abort };
             cpu.frames.set_scale(scale);
+            let want_alpha = host.options.transparent
+                || crate::window::surface::draws_need_under_alpha(rt.native_views());
+            let Frames::MacOs(ref mut mac_frames) = cpu.frames;
+            if mac_frames.set_alpha(want_alpha) {
+                state.owed = true;
+            }
             let Cpu { frames, painter } = cpu;
             let opts = CpuPaintOpts { size, has_comp, sync_resident_caches: true, report_degraded_blocker: true };
             match paint_cpu_frames(

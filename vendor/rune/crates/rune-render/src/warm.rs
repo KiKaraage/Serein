@@ -56,6 +56,7 @@ pub struct WarmRenderer {
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) compact_glyphs_enabled: bool,
     pub(crate) count: u32,
+    pub(crate) span_run_policy: crate::draw::SpanRunPolicy,
     pub(crate) layers: layers::Layers,
     pub(crate) srgb_blend: bool,
     pub(crate) effects: Vec<(u32, Instance)>,
@@ -71,6 +72,7 @@ pub struct WarmRenderer {
     pub(crate) fills: std::sync::Mutex<Option<fill::PendingFills>>,
     #[doc(hidden)]
     pub device_key: DeviceKey,
+    pub(crate) is_software_adapter: bool,
     pub(crate) max_texture_dim: u32,
     pub(crate) clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
     pub(crate) damage: std::sync::Mutex<damaged::DamageState>,
@@ -127,6 +129,7 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,
+            span_run_policy,
             layers,
             srgb_blend,
             effects,
@@ -141,6 +144,7 @@ impl Renderer {
             uploads,
             fills,
             device_key,
+            is_software_adapter,
             max_texture_dim,
             clear_quad,
             damage,
@@ -155,6 +159,8 @@ impl Renderer {
             fade_stops: [0.0; 2],
             #[cfg(feature = "media")]
             surfaces_building,
+            #[cfg(feature = "media")]
+            surface_content_gen: 0,
             pipeline,
             format,
             shader,
@@ -191,6 +197,7 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,
+            span_run_policy,
             ground: None,
             layers,
             srgb_blend,
@@ -206,7 +213,9 @@ impl Renderer {
             uploads,
             fills,
             device_key,
+            is_software_adapter,
             prefer_backdrop_blit: cfg!(target_vendor = "apple"),
+            supports_first_instance: !cfg!(target_arch = "wasm32"),
             host_hooks: None,
             max_texture_dim,
             clear_quad,
@@ -269,6 +278,8 @@ impl Renderer {
             fade_stops: _,
             #[cfg(feature = "media")]
             surfaces_building,
+            #[cfg(feature = "media")]
+            surface_content_gen: _,
             pipeline,
             format,
             shader,
@@ -305,6 +316,7 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,
+            span_run_policy,
             ground: _,
             layers,
             srgb_blend,
@@ -320,7 +332,9 @@ impl Renderer {
             uploads,
             fills,
             device_key,
+            is_software_adapter,
             prefer_backdrop_blit: _,
+            supports_first_instance: _,
             host_hooks: _,
             max_texture_dim,
             clear_quad,
@@ -371,6 +385,7 @@ impl Renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled,
             count,
+            span_run_policy,
             layers,
             srgb_blend,
             effects,
@@ -385,6 +400,7 @@ impl Renderer {
             uploads,
             fills,
             device_key,
+            is_software_adapter,
             max_texture_dim,
             clear_quad,
             damage,

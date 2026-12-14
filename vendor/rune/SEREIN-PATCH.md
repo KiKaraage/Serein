@@ -1,8 +1,9 @@
 # Vendored Rune for Serein
 
-Source: `anomalyco/rune` at `be0b669b885086a0d3000b19c61b16df40f912b8`
-("fix(web,input): detect zoom-scaled Chromium mouse-wheel notches for smooth
-scrolling (#6584)"), MIT. Vendored 2026-12-13 for the parallel Rune UI port
+Source: `anomalyco/rune` at `6310d14246e7dc3955f74990ef5604388c18e086`
+("feat(node-graph): add HitSpace, EdgeStroke, PortShape, PortStyle, and
+port_view (#7053)"), MIT. Vendored 2026-12-13; rev-bumped 2026-12-14
+(previously be0b669b, journal J8/J19) for the parallel Rune UI port
 (`docs/rune-ui-rfc.md` §3, §12); see that RFC for the decision record.
 
 This tree is **not** a `cargo package` snapshot like `vendor/egui`. Upstream
@@ -10,7 +11,8 @@ Rune publishes no crates, so the vendored tree is a filtered copy of the
 upstream git checkout at the pinned revision:
 
 - `crates/` holds the dependency closure of `rune`, `rune-edit`, and
-  `rune-kit-core` (with its `markdown` feature) at that revision — 22 crates.
+  `rune-kit-core` (with its `markdown` feature) at that revision — 23 crates
+  (`rune-speech` joined the closure upstream between be0b669b and 6310d14).
   Upstream crates outside the closure (`rune-cli`, `rune-embed`, `rune-fx`,
   `rune-i18n`, `rune-kit`, `rune-knobs`, `rune-light`, `rune-mac`,
   `rune-notify`, `rune-perf`, `rune-perf-monitor`, `rune-psychoscript`,

@@ -7,70 +7,7 @@ use std::rc::Rc;
 use rune_motion::{Anim, Spring, Transition};
 
 use crate::cold::{Cold, Empty};
-use crate::el::{A11y, Anchor, FocusSpec, GrowthSpec, InputSpec, ScrollAxes, ScrollEdges, ScrollSpec, Sticky, WindowDrag};
-
-/// Which macOS Option key acts as Alt while an [`El::ime_cursor`](crate::El::ime_cursor) caret
-/// holds the input method ([`El::ime_option_as_alt_mode`](crate::El::ime_option_as_alt_mode)).
-///
-/// Mirrors winit's macOS `OptionAsAlt` (`None`, `OnlyLeft`, `OnlyRight`, `Both`). Ignored off
-/// macOS.
-///
-/// ```
-/// use rune::{OptionAsAlt, el};
-///
-/// let caret = el().ime_cursor().ime_option_as_alt_mode(OptionAsAlt::Left);
-/// # let _ = caret;
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum OptionAsAlt {
-    /// Neither Option key acts as Alt: both compose the keyboard layout's characters and reach
-    /// the input method as usual (the default).
-    #[default]
-    None,
-    /// Only the left Option key acts as Alt; the right Option key keeps composing the layout's
-    /// characters (such as `[` or `@` on a German keyboard).
-    Left,
-    /// Only the right Option key acts as Alt; the left Option key keeps composing the layout's
-    /// characters.
-    Right,
-    /// Both Option keys act as Alt (same as `El::ime_option_as_alt(true)`).
-    Both,
-}
-
-impl From<bool> for OptionAsAlt {
-    #[inline]
-    fn from(on: bool) -> Self {
-        if on { Self::Both } else { Self::None }
-    }
-}
-
-/// Content purpose hint published to the platform input method while an
-/// [`El::ime_cursor`](crate::El::ime_cursor) caret holds the input method
-/// ([`El::ime_purpose`](crate::El::ime_purpose)).
-///
-/// Mirrors winit's `ImePurpose` (`Normal`, `Password`, `Terminal`). Used on Wayland
-/// (`zwp_text_input_v3.set_content_type`), where compositors and virtual keyboards adapt
-/// their input behaviour to the surface (for example, KDE Plasma Keyboard skips its
-/// hold-key accent popup for `Terminal` so key repeat works while IME composition stays
-/// available). Ignored on platforms where winit does not expose IME purpose.
-///
-/// ```
-/// use rune::{ImePurpose, el};
-///
-/// let caret = el().ime_cursor().ime_purpose(ImePurpose::Terminal);
-/// # let _ = caret;
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ImePurpose {
-    /// Ordinary text input (the default).
-    #[default]
-    Normal,
-    /// Password or secret input.
-    Password,
-    /// Terminal input.
-    Terminal,
-}
+use crate::el::{A11y, Anchor, FocusSpec, GrowthSpec, ImePurpose, InputSpec, OptionAsAlt, ScrollAxes, ScrollEdges, ScrollSpec, Sticky, WindowDrag};
 
 /// Common element cold fields kept inline (`<= 160 B` on 64-bit, matching `NodeCold`) so elements
 /// that only set `label`, `help`, `a11y`, `focus`, `input`, `transition`, `scroll`, `motion`, or
@@ -126,6 +63,14 @@ impl std::ops::DerefMut for ElCold {
     }
 }
 
+/// How a descendant follows the bottom of a growth row. Store the translation
+/// clamp as bits so memo and paint comparisons preserve exact float identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowBottom {
+    Move { min_top_bits: u32 },
+    Stretch,
+}
+
 /// Rarely set element fields (overlays, portals, virtualization, live bindings, scroll/help
 /// extras, native views, materials, custom data, and debug locations) allocated behind
 /// `ElCold::rare` only when populated.
@@ -135,7 +80,7 @@ pub(crate) struct ElRare {
     pub(crate) loop_times: Option<u32>,
     pub(crate) trace_name: Option<&'static str>,
     pub(crate) trace_namespace: Option<(&'static str, &'static str)>,
-    pub(crate) ride_bottom: Option<f32>,
+    pub(crate) ride_bottom: Option<RowBottom>,
     /// A role outside `RoleTag`'s table, read when the tag is `RoleTag::CUSTOM`.
     pub(crate) role: &'static str,
     pub(crate) live: Vec<crate::live::Bound>,
@@ -148,14 +93,18 @@ pub(crate) struct ElRare {
     pub(crate) lead: Option<(Spring, Spring)>,
     /// `El::animated_changes`: an ancestor's `El::instant_changes` stops here.
     pub(crate) animated_changes: bool,
+    /// `El::unmirrored`: a right-to-left parent doesn't mirror where it sits.
+    pub(crate) unmirrored: bool,
+    /// `El::width_leads`: the X axis springs faster when resizing or traveling.
+    pub(crate) width_leads: bool,
     /// `El::instant_entrances`: what this subtree gains mounts whole.
     pub(crate) instant_entrances: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
     pub(crate) option_as_alt: OptionAsAlt,
     /// `El::ime_purpose`.
     pub(crate) ime_purpose: ImePurpose,
-    /// `El::window_resize` edge, read when `ElFlags` holds the resize tag.
-    pub(crate) window_resize: Option<crate::ResizeEdge>,
+    /// `El::window_drag_only` / `El::window_resize` mode, read when `ElFlags` holds the cold drag tag.
+    pub(crate) window_drag_cold: WindowDrag,
     pub(crate) transition_motion: Option<Box<(Anim, Anim)>>,
     pub(crate) transition_opacity_motion: Option<Box<(Anim, Anim)>>,
     /// `El::enter_in_instant`: play this element's entrance transition in a `Tx::instant` commit.
@@ -186,6 +135,8 @@ pub(crate) struct ElRare {
     pub(crate) virtual_rows: Option<Rc<crate::el::virtual_rows::RowSource>>,
     /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
     pub(crate) virtual_rows_version: Option<u64>,
+    /// [`El::virtual_rows_prefix_version`](crate::El::virtual_rows_prefix_version), hashed.
+    pub(crate) virtual_rows_prefix_version: Option<u64>,
     /// [`El::virtual_rows_append_only`](crate::El::virtual_rows_append_only).
     pub(crate) virtual_rows_append_only: bool,
     /// [`El::virtual_selection_skip_eager`](crate::El::virtual_selection_skip_eager).
@@ -279,8 +230,8 @@ impl Empty for ElRare {
         looping: None, loop_times: None, trace_name: None, trace_namespace: None,
         ride_bottom: None, role: "group", live: Vec::new(), above: None, above_boundary: None,
         portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
-        animated_changes: false, instant_entrances: false, option_as_alt: OptionAsAlt::None,
-        ime_purpose: ImePurpose::Normal, window_resize: None, transition_motion: None,
+        animated_changes: false, unmirrored: false, width_leads: false, instant_entrances: false, option_as_alt: OptionAsAlt::None,
+        ime_purpose: ImePurpose::Normal, window_drag_cold: WindowDrag::None, transition_motion: None,
         transition_opacity_motion: None, enter_in_instant: false, matched: None,
         matched_motion: None, wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None,
         on_path: None, sticky: None,
@@ -294,7 +245,7 @@ impl Empty for ElRare {
         },
         growth: None, virtual_estimate: None, virtual_axis: None, virtual_grid: None,
         virtual_grid_full_rows: None,
-        virtual_rows: None, virtual_rows_version: None, virtual_rows_append_only: false,
+        virtual_rows: None, virtual_rows_version: None, virtual_rows_prefix_version: None, virtual_rows_append_only: false,
         virtual_selection_skip_eager: false, virtual_overscan: None, virtual_row_heights: None,
         virtual_row_heights_version: None, virtual_row_estimates: None,
         virtual_row_estimates_version: None, virtual_row_set_pos: None, virtual_row_labels: None,
@@ -339,8 +290,26 @@ fn make_cold_mut(rc: &mut Rc<ElColdSlotInner>) -> &mut ElCold {
 }
 
 /// 8-byte cold + memo slot on [`El`](crate::El).
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct ElColdSlot(pub(crate) Option<Rc<ElColdSlotInner>>);
+
+impl Clone for ElColdSlot {
+    #[inline]
+    fn clone(&self) -> Self {
+        let Some(rc) = &self.0 else { return Self(None) };
+        let has_target = match rc.as_ref() {
+            ElColdSlotInner::Cold(c) => {
+                c.rare.get().is_some_and(|r| r.portal.as_deref().is_some_and(|p| p.overlay_target.is_some()))
+                    || c.memo.as_deref().is_some_and(|b| b.has_overlay_target)
+            }
+            ElColdSlotInner::Memo(b) => b.has_overlay_target,
+        };
+        if has_target {
+            crate::el::portal::note_overlay_target_seen();
+        }
+        Self(Some(Rc::clone(rc)))
+    }
+}
 
 impl ElColdSlot {
     pub(crate) const NONE: Self = Self(None);
@@ -407,9 +376,7 @@ impl ElColdSlot {
         let is_memo = match self.0.as_deref()? {
             ElColdSlotInner::Memo(_) => true,
             ElColdSlotInner::Cold(c) => {
-                if c.memo.is_none() {
-                    return None;
-                }
+                c.memo.as_ref()?;
                 false
             }
         };
@@ -615,7 +582,8 @@ pub(crate) struct ElFlags(u16);
 impl ElFlags {
     /// This element or anything under it uses `virtualize` or `virtual_rows`.
     pub(crate) const HAS_VIRTUAL: u16 = 1;
-    pub(crate) const WIDTH_LEADS: u16 = 1 << 1;
+    /// This element or a descendant carries an inline [`El::portal`](crate::El::portal) attachment.
+    pub(crate) const HAS_PORTAL: u16 = 1 << 1;
     pub(crate) const ANIMATE_LAYOUT: u16 = 1 << 2;
     pub(crate) const INSTANT_CHANGES: u16 = 1 << 3;
     pub(crate) const VIRTUAL_MOUNT: u16 = 1 << 4;
@@ -633,8 +601,10 @@ impl ElFlags {
     /// `El::dir`: none (its parent's), `Ltr`, `Rtl` or `Auto`.
     const DIR_SHIFT: u16 = 13;
     const DIR_MASK: u16 = 0b11 << Self::DIR_SHIFT;
-    /// `El::unmirrored`: a right-to-left parent doesn't mirror where it sits.
-    pub(crate) const UNMIRRORED: u16 = 1 << 15;
+    /// This element or an unexpanded descendant mounts a [`RetainedRegion`](crate::RetainedRegion)
+    /// (excluding inline [`El::portal`](crate::El::portal) attachments, which expand when portals relocate).
+    pub(crate) const HAS_RETAINED: u16 = 1 << 15;
+    const PROPAGATED: u16 = Self::HAS_VIRTUAL | Self::HAS_PORTAL | Self::HAS_RETAINED;
 
     #[inline(always)]
     pub(crate) fn dir(self) -> Option<crate::Direction> {
@@ -666,6 +636,12 @@ impl ElFlags {
         if on { self.0 |= bit } else { self.0 &= !bit }
     }
 
+    /// Copies bottom-up subtree markers (`HAS_VIRTUAL`, `HAS_PORTAL`, `HAS_RETAINED`) from a child.
+    #[inline(always)]
+    pub(crate) fn propagate_from(&mut self, child: ElFlags) {
+        self.0 |= child.0 & Self::PROPAGATED;
+    }
+
     #[inline(always)]
     pub(crate) fn window_drag_raw(self) -> u16 {
         (self.0 & Self::DRAG_MASK) >> Self::DRAG_SHIFT
@@ -677,7 +653,7 @@ impl ElFlags {
             WindowDrag::None => 0,
             WindowDrag::Drag => 1,
             WindowDrag::NoDrag => 2,
-            WindowDrag::Resize(_) => 3,
+            WindowDrag::DragOnly | WindowDrag::Resize(_) => 3,
         };
         self.0 = (self.0 & !Self::DRAG_MASK) | (bits << Self::DRAG_SHIFT);
     }
@@ -739,14 +715,14 @@ impl crate::El {
         }
     }
 
-    /// What a press on this element does to its window (`window_drag`, `no_window_drag`,
-    /// `window_resize`), reading `cold` only when the resize tag is set.
+    /// What a press on this element does to its window (`window_drag`, `window_drag_only`,
+    /// `no_window_drag`, `window_resize`), reading `cold` only when the cold drag tag is set.
     #[inline(always)]
     pub(crate) fn window_drag_mode(&self) -> WindowDrag {
         match self.flags.window_drag_raw() {
             1 => WindowDrag::Drag,
             2 => WindowDrag::NoDrag,
-            3 => self.cold.window_resize.map_or(WindowDrag::None, WindowDrag::Resize),
+            3 => self.cold.window_drag_cold,
             _ => WindowDrag::None,
         }
     }

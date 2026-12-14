@@ -33,16 +33,6 @@ pub(crate) const MSL_VERSIONS: [(u8, u8); 6] = [
     (2, 3),
 ];
 
-/// Parses the major version number from `kern.osproductversion` (for example `"15.8.3"` -> `15`).
-/// Returns `0` when the string is empty or unparseable.
-pub(crate) fn parse_os_major(version: &str) -> u32 {
-    version
-        .split('.')
-        .next()
-        .and_then(|major| major.trim().parse().ok())
-        .unwrap_or(0)
-}
-
 /// Maps an iOS/iPadOS/tvOS major OS version onto the matching macOS major version scale used by
 /// [`select_msl_version`]. Numbering meets at 26; earlier, iOS 18..=15 align with macOS 15..=12.
 #[cfg_attr(all(not(test), target_os = "macos"), allow(dead_code))]
@@ -119,6 +109,9 @@ pub(crate) fn is_version_rejection(error: &str) -> bool {
                 || contains_ascii_ignore_case(error, "not supported")))
 }
 
+/// Naga WGSL-to-MSL translation failure kept behind a cold heap allocation inside [`AttemptError`].
+pub(crate) struct TranslateAttemptError(pub(crate) String);
+
 /// Metal compiler rejection details kept behind a cold heap allocation inside [`AttemptError`].
 pub(crate) struct CompileAttemptError {
     pub(crate) raw: String,
@@ -129,7 +122,7 @@ pub(crate) struct CompileAttemptError {
 pub(crate) enum AttemptError {
     /// Naga failed to translate WGSL for this MSL version (for example, a shader feature requires
     /// a newer language standard). Stops downgrading immediately.
-    Translate(Box<String>),
+    Translate(Box<TranslateAttemptError>),
     /// Metal rejected the translated MSL source.
     Compile(Box<CompileAttemptError>),
 }
@@ -138,7 +131,7 @@ impl AttemptError {
     #[cold]
     #[inline(never)]
     pub(crate) fn translate(msg: impl Into<String>) -> Self {
-        Self::Translate(Box::new(msg.into()))
+        Self::Translate(Box::new(TranslateAttemptError(msg.into())))
     }
 
     #[cold]
@@ -191,7 +184,7 @@ pub(crate) fn compile_with_fallback<T>(
             Err(AttemptError::Translate(err)) => {
                 return Err(match first_error {
                     Some(first) => format_fallback_error(first, &tried_lower),
-                    None => *err,
+                    None => err.0,
                 });
             }
             Err(AttemptError::Compile(err)) => {

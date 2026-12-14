@@ -1150,3 +1150,43 @@ shell lockfile, which is now **tracked** (it encodes the pin; header
 comment in `tools/rune-shell/Cargo.toml` warns against unpinned updates).
 An earlier wrong hypothesis (profile opt-level pin) was tested, falsified
 by the fingerprint diff, and removed before commit. 27/27 tests green.
+
+### J19 — 2026-12-14: upstream catch-up + Rune rev bump to 6310d1424
+
+**Serein upstream.** Merged `upstream/main` into `rune`: 58 commits
+(PRs #1319–#1471 — stage UI, sticker surfaces, 1 GiB upload limits,
+in-app video embeds work, updater release notes, egui-wgpu surface clamp
+patch #1471, Flatpak Pulse-cookie fix #1447, dependency bumps off yanked
+`owned_ttf_parser`, serde 1.0.230/1.0.157). Only conflicts were the 15
+locale catalogs (upstream appended new keys at file end exactly where
+the `rune-nav-*` block sits); resolved by keeping both blocks, one
+`rune-nav-servers =` per catalog verified, shipped i18n tests 6/6.
+Shipped API drift into the shell's seam is additive only (new `Command`
+variants fall through the logger's `_` arm, new State fields defaulted);
+markdown.rs changes are rendering-side (`show_with_images` gained a
+channel param), the parse half the shell mirrors is unchanged.
+
+**Rune rev bump.** `anomalyco/rune` dev moved 298 commits
+(be0b669b → `6310d1424`, "node-graph HitSpace… (#7053)"): 2,559 files
+including the five vendor forks. Re-vendored the same way as J8 (closure
+recomputed — `rune-speech` joined the closure upstream, now 23 crates;
+new upstream crate `rune-update` outside it), vendored root manifest
+regenerated from the new upstream pins (67 workspace.dependencies),
+de-workspacing re-run (367+ hits → 0; the two multi-line `web-sys` tables
+fixed manually again), `rune-theme-opencode` dev-dep dropped again,
+`SEREIN-PATCH.md` updated with the new SHA and the closure-count note.
+No upstream crate sources are patched.
+
+**Re-validation on the new rev (all serial).** Shell: 27/27 `Runtime`
+tests against new Rune + merged crates, twice (cold build then warm tmux
+confirmation, EXIT:0). Spikes: all 7 green — composer_pills 9/9,
+timeline_virtual 4/4, narrow_mode 12/12, inline_images 5/5,
+discord_markdown inventory unchanged, hover_toolbar 10/10,
+login_coexistence 6/6. First shell/spike builds were cold (~20 min each
+on this host; spikes target ~13 GB — disk reached 94% mid-run, shell
+target reclaimed to keep ≥15 GB, spikes target reclaimed after).
+`.gitignore` now covers `tools/*/target/` and the untracked
+`tools/rune-spikes/Cargo.lock` (the shell's lockfile stays tracked for
+the wasmi pin).
+
+**Flatpak output.** Built next (J20 records the build).

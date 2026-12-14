@@ -96,12 +96,15 @@ use pass::{ActivePass, Backdrop};
 
 pub use Renderer as RendererCore;
 pub use backdrop_blur::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, MAX_BACKDROP_BLURS};
+pub use layers::blur_atlas::BlurCohortSlot;
 pub use blend::{blend_mode_state, blend_state};
 pub use damaged::KeptDraw;
 pub use damaged::MAX_RECTS;
 pub use damaged::{CopyPlan, CopyRing, CopyRingTarget, ScrollBlit, scroll_blit_fits};
 #[cfg(not(target_arch = "wasm32"))]
 pub use damaged::restore_via_copy as damage_restore_via_copy;
+#[cfg(not(target_arch = "wasm32"))]
+pub use damaged::supports_scroll_blit as damage_supports_scroll_blit;
 pub use damaged::supports_clear;
 pub use draw::{
     COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
@@ -209,9 +212,21 @@ pub fn backdrop_blur_visible(instance: &Instance, viewport: (u32, u32)) -> bool 
     backdrop_blur::plan_region(instance, viewport).is_some()
 }
 
-/// Rows the first glyph atlas page's texture starts with: a window that shows a few labels holds
-/// 512 KiB of it, not 4 MiB. It doubles as its shelves fill, up to `ATLAS_SIZE` (`prepare`).
+/// Minimum rows a glyph atlas page texture starts or shrinks to (512 KiB): secondary pages
+/// start here, `FillPass` pre-builds projections from here up to `ATLAS_SIZE`, and hidden empty
+/// atlas shrinks reclaim page 0 down to this floor.
 pub const ATLAS_START_ROWS: u32 = 256;
+
+/// Initial rows for glyph atlas page 0 on the GPU.
+///
+/// Desktop GPU targets pre-size page 0 to `1024` rows (`2048 × 1024` `R8Unorm` = `2.0 MiB`) so
+/// opening dense code/diff views with monospace, bold, and italic glyphs avoids `256 -> 512 -> 1024`
+/// page-0 reallocations and `rebind_all` storms. Mobile (`ios`, `android`) and `wasm32` keep
+/// `ATLAS_START_ROWS` (`256` rows = `512 KiB`) for tighter memory headroom.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub const ATLAS_PAGE0_START_ROWS: u32 = 1024;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+pub const ATLAS_PAGE0_START_ROWS: u32 = ATLAS_START_ROWS;
 
 /// `RUNE_LOOP_CHECK=2` found a picture that differed from the whole frame's (`pixel_check`), so
 /// the process's exit code is 3.
@@ -311,6 +326,8 @@ macro_rules! def_renderer {
             $vis surface_importer: Option<rune_media::native_surface::SurfaceImporter>,
             #[cfg(feature = "media")]
             $vis surfaces_building: Option<rune_media::native_surface::Building>,
+            #[cfg(feature = "media")]
+            $vis surface_content_gen: u64,
             $vis pipeline: wgpu::RenderPipeline,
             $vis format: wgpu::TextureFormat,
             $vis shader: Option<dxbc::Shaders>,
@@ -339,6 +356,7 @@ macro_rules! def_renderer {
             #[cfg(any(test, feature = "test-hooks"))]
             $vis compact_glyphs_enabled: bool,
             $vis count: u32,
+            $vis span_run_policy: draw::SpanRunPolicy,
             $vis ground: Option<draw::ground::GroundFill>,
             $vis layers: layers::Layers,
             $vis srgb_blend: bool,
@@ -355,7 +373,9 @@ macro_rules! def_renderer {
             $vis uploads: upload::Uploads,
             $vis fills: std::sync::Mutex<Option<fill::PendingFills>>,
             $vis device_key: DeviceKey,
+            $vis is_software_adapter: bool,
             $vis prefer_backdrop_blit: bool,
+            $vis supports_first_instance: bool,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
             $vis max_texture_dim: u32,
             $vis clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
@@ -385,10 +405,36 @@ impl Renderer {
         self.device_key = key;
     }
 
+    /// Whether this renderer runs on a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. WARP).
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_software_adapter(&self) -> bool {
+        self.is_software_adapter
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_software_adapter_for_test(&mut self, software: bool) {
+        self.is_software_adapter = software;
+    }
+
     #[doc(hidden)]
     #[inline]
     pub fn set_prefer_backdrop_blit(&mut self, prefer: bool) {
         self.prefer_backdrop_blit = prefer;
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn supports_first_instance(&self) -> bool {
+        self.supports_first_instance
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_supports_first_instance(&mut self, supported: bool) {
+        self.supports_first_instance = supported;
     }
 
     #[doc(hidden)]
@@ -404,6 +450,17 @@ impl Renderer {
     pub(crate) fn forget_instances(&mut self) {
         self.uploads.forget_instances();
         self.forget_compact_glyphs();
+    }
+
+    pub(crate) fn rotate_compact_glyphs(&mut self) {
+        if let Some(cg) = self.compact_glyphs.active_mut() {
+            cg.mark_force_recreate();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_hoist_disjoint_runs(&mut self, enabled: bool) {
+        self.uploads.hoist_disjoint_runs = enabled;
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -496,6 +553,12 @@ impl Renderer {
         self.layers.pending_drop_shadows.clear(); self.layers.pending_drop_shadows.extend_from_slice(shadows);
     }
 
+    #[doc(hidden)]
+    pub fn set_presence_blur_cohort(&mut self, cohort: &[layers::blur_atlas::BlurCohortSlot]) {
+        self.layers.blur_atlas.cohort.clear();
+        self.layers.blur_atlas.cohort.extend_from_slice(cohort);
+    }
+
     pub fn fade_stops(&self) -> [f32; 2] {
         self.fade_stops
     }
@@ -511,6 +574,82 @@ impl Renderer {
         format: wgpu::TextureFormat,
     ) -> Result<Renderer, String> {
         Self::try_create(device, format, true).map_err(Into::into)
+    }
+
+    /// Makes and drops the unfaded SIMD32 compact gray-glyph pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_compact_glyph_unfaded(&self, device: &wgpu::Device) {
+        drop(draw::compact_glyph::pipeline::compile_unfaded_wgsl_now(
+            device,
+            &self.bind_layout,
+            self.format,
+        ));
+    }
+
+    /// Makes and drops the unfaded SIMD32 compact LCD-glyph pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_unfaded(&self, device: &wgpu::Device) {
+        drop(draw::compact_glyph::pipeline::compile_lcd_unfaded_wgsl_now(
+            device,
+            &self.bind_layout,
+            self.format,
+        ));
+    }
+
+    /// Makes and drops the single-source grayscale LCD fallback pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_compact_glyph_lcd_gray(&self, device: &wgpu::Device) {
+        drop(draw::compact_glyph::pipeline::compile_lcd_gray_wgsl_now(
+            device,
+            &self.bind_layout,
+            self.format,
+        ));
+    }
+
+    /// Makes and drops the fast clamped premultiplied `Kind::Image` pipeline from WGSL, for `regen_dxbc`.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn make_image_fast(&self, device: &wgpu::Device) {
+        let shader = dxbc::Shaders::from_wgsl(device, Some("image fast"), uber_wgsl::IMAGE_FAST);
+        drop(Self::pipeline_with(
+            device,
+            &self.layout,
+            &shader,
+            self.format,
+            "vs",
+            "uber pinned image fast",
+            blend_state(Blend::SourceOver),
+        ));
+    }
+
+    /// Makes and drops the 5x4 color-matrix filtered backdrop composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
+        backdrop_blur::filter::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the affine/perspective layer composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_affine_layer(&self, device: &wgpu::Device) {
+        layers::affine::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the linear-mask layer composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_layer_mask(&self, device: &wgpu::Device) {
+        layers::mask::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the `ScrollFade::blur` Pass 1 pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_pass1(&self, device: &wgpu::Device) {
+        layers::scroll_fade_blur::compile_pass1_wgsl_now(device, self.layer_format());
+    }
+
+    /// Makes and drops the `ScrollFade::blur` Pass 2 composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
+        layers::scroll_fade_blur::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
     }
 }
 

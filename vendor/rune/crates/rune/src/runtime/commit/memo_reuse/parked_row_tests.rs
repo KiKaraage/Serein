@@ -1,0 +1,305 @@
+//! Compact row-memo parking tests verifying `MIN_PARK_LEN == 4` for 4–8 node code/diff rows.
+
+#![forbid(unsafe_code)]
+
+use super::{MAX_PARKED_BYTES, MAX_PARKED_NODES, MAX_PARKED_SUBTREES, MIN_PARK_LEN};
+use crate::render::Instance;
+use crate::{Color, Cx, El, Env, Runtime, col, el, memo, row, text};
+
+fn maybe_memo(
+    use_memo: bool,
+    id: impl Into<String>,
+    ver: impl std::hash::Hash,
+    build: impl FnOnce() -> El,
+) -> El {
+    let key = id.into();
+    if use_memo {
+        memo(key, ver, build)
+    } else {
+        build().key(key)
+    }
+}
+
+fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
+    assert_eq!(
+        memo_rt.commit.layout.live_count(),
+        memo_rt.commit.memo.present_len,
+        "{step}: live_count must equal present_len",
+    );
+    assert_eq!(memo_rt.tree.nodes.len(), fresh_rt.tree.nodes.len(), "{step}: node count");
+    for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
+        assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
+        assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
+        assert_eq!(a.local, b.local, "{step}: node[{idx}] local");
+        assert_eq!(a.target, b.target, "{step}: node[{idx}] target");
+        assert_eq!(a.vis.fill, b.vis.fill, "{step}: node[{idx}] fill");
+    }
+    let bytes_a: &[u8] = bytemuck::cast_slice::<Instance, u8>(&memo_rt.instances);
+    let bytes_b: &[u8] = bytemuck::cast_slice::<Instance, u8>(&fresh_rt.instances);
+    assert_eq!(bytes_a, bytes_b, "{step}: paint instances must match");
+}
+
+#[test]
+fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
+    assert_eq!(MIN_PARK_LEN, 4);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(
+        (MAX_PARKED_SUBTREES, MAX_PARKED_NODES, MAX_PARKED_BYTES),
+        (1_024, 65_536, 12 << 20),
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!(
+        (MAX_PARKED_SUBTREES, MAX_PARKED_NODES, MAX_PARKED_BYTES),
+        (16, 16_384, 2 << 20),
+    );
+
+    #[derive(Clone)]
+    struct RowTabState {
+        use_memo: bool,
+        tab: u8,
+    }
+
+    fn view(s: &RowTabState, _: &mut Cx<RowTabState>) -> El {
+        let body = match s.tab {
+            // 4-node CodeViewer-style row memo (row + gutter + indicator + code text)
+            // plus 8-node DiffView-style row memo (row + old-num + new-num + marker + 4 spans).
+            0 => col()
+                .key("tab-rows")
+                .w_full()
+                .children([
+                    maybe_memo(s.use_memo, "code-row-0", 1u32, || {
+                        row().w_full().children([
+                            text("42").key("ln"),
+                            el().size(2.0, 14.0).fill(Color::WHITE).key("bar"),
+                            text("let x = compute(a, b);").key("src"),
+                        ])
+                    }),
+                    maybe_memo(s.use_memo, "diff-row-0", 1u32, || {
+                        row().w_full().children([
+                            text("10").key("old"),
+                            text("11").key("new"),
+                            text("+").key("sig"),
+                            el().size(4.0, 14.0).fill(Color::WHITE).key("pad"),
+                            text("fn ").key("t0"),
+                            text("park").key("t1"),
+                            text("()").key("t2"),
+                        ])
+                    }),
+                ]),
+            // 3-node subtree (< MIN_PARK_LEN = 4) must still skip parking.
+            1 => col().key("tab-tiny").w_full().child(maybe_memo(
+                s.use_memo,
+                "tiny-row",
+                1u32,
+                || row().w_full().children([text("1").key("a"), text("2").key("b")]),
+            )),
+            _ => col().key("tab-empty").w_full(),
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let mut rt_m = Runtime::new(
+        RowTabState { use_memo: true, tab: 0 },
+        view,
+        (480.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_f = Runtime::new(
+        RowTabState { use_memo: false, tab: 0 },
+        view,
+        (480.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt_m.frame(0.0);
+    rt_f.frame(0.0);
+    assert_same_tree(&rt_m, &rt_f, "mount-rows");
+
+    // Unmount tab 0 -> both the 4-node code row and 8-node diff row park cleanly (12 nodes total).
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tab = 2;
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_same_tree(&rt_m, &rt_f, "unmount-rows");
+    assert_eq!(rt_m.commit.memo.parked.len(), 2, "4-node and 8-node row memos must both park");
+    assert_eq!(rt_m.commit.memo.parked.total_nodes(), 4 + 8);
+    assert!(rt_m.commit.memo.parked.all_taffy_sentinels());
+
+    // Switch back to tab 0 -> both compact row memos splice directly from ParkedSubtrees.
+    let splices_before = rt_m.commit.memo.parked.splice_count();
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tab = 0;
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_same_tree(&rt_m, &rt_f, "remount-rows");
+    assert_eq!(
+        rt_m.commit.memo.parked.splice_count(),
+        splices_before + 2,
+        "both 4-node and 8-node row memos must splice cleanly on warm return",
+    );
+    assert_eq!(rt_m.commit.memo.parked.len(), 0, "live spliced rows leave parked deck");
+
+    // Switch to tab 1 (parks tab 0's 2 rows), flush with rest() -> 0 B, then unmount tab 1
+    // (3-node row < MIN_PARK_LEN = 4) -> must NOT park.
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tab = 1;
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_same_tree(&rt_m, &rt_f, "mount-tiny");
+    assert_eq!(rt_m.commit.memo.parked.len(), 2);
+    rt_m.rest();
+    assert_eq!(rt_m.commit.memo.parked.len(), 0, "rest() flushes parked subtrees");
+    assert_eq!(rt_m.commit.memo.parked.lease_bytes(), 0, "rest() flushes parked lease to 0 B");
+
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tab = 2;
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_same_tree(&rt_m, &rt_f, "unmount-tiny");
+    assert_eq!(rt_m.commit.memo.parked.len(), 0, "3-node subtree (< MIN_PARK_LEN) must not park");
+}
+
+#[test]
+fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closures() {
+    use std::borrow::Cow;
+
+    use crate::ScrollSpec;
+
+    struct ClosureTab {
+        active: usize,
+        large_capture: bool,
+    }
+    fn memo_view(s: &ClosureTab, _: &mut Cx<ClosureTab>) -> El {
+        let body = if s.active == 0 {
+            let large = s.large_capture;
+            memo("closure-tab", large, move || {
+                let mut rows = Vec::with_capacity(6);
+                for i in 0..6 {
+                    let row_el = if large {
+                        let payload = [i as u8; 512];
+                        let rare_payload = [i as u8; 512];
+                        el().size(40.0, 20.0)
+                            .key(format!("r-{i}"))
+                            .on_press(move |_: &mut ClosureTab| {
+                                std::hint::black_box(payload);
+                            })
+                            .on_double_press(move |_: &mut ClosureTab| {
+                                std::hint::black_box(rare_payload);
+                            })
+                    } else {
+                        el().size(40.0, 20.0)
+                            .key(format!("r-{i}"))
+                            .on_press(|_: &mut ClosureTab| {})
+                            .on_double_press(|_: &mut ClosureTab| {})
+                    };
+                    rows.push(row_el);
+                }
+                col().w_full().h(200.0).children(rows)
+            })
+        } else {
+            memo("other-tab", 1u32, || col().w_full().h(200.0).child(text("Other").key("o")))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    // 1. Memo-backed parked subtree: MemoCache::cold_bytes() already accounts the shared handler
+    // closures on `rune.runtime.memo.cold`, so ParkedFlatCore must NOT double-charge them.
+    let measure_memo = |large_capture: bool| -> (usize, u64) {
+        let mut rt = Runtime::new(
+            ClosureTab { active: 0, large_capture },
+            memo_view,
+            (320.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.commit.memo.parked.len(), 1, "closure tab must park on unmount");
+        (rt.commit.memo.parked.total_bytes(), rt.commit.memo.cold_bytes())
+    };
+    let (memo_parked_small, memo_cold_small) = measure_memo(false);
+    let (memo_parked_large, memo_cold_large) = measure_memo(true);
+    assert!(
+        memo_cold_large >= memo_cold_small + 6 * 1024,
+        "MemoCache cold entry must account captured closures (small={memo_cold_small}, large={memo_cold_large})",
+    );
+    assert!(
+        memo_parked_large < memo_parked_small + 1024,
+        "ParkedFlatCore must not double-count closures already accounted by MemoCache (small={memo_parked_small}, large={memo_parked_large})",
+    );
+
+    // 2. Unmemoized `ParkedKey::List` (`virtual_rows` outside any `memo(...)`): its row closures
+    // are NOT in `MemoCache`, so `ParkedFlatCore` must include their full captured closure bytes.
+    fn list_view(s: &ClosureTab, _: &mut Cx<ClosureTab>) -> El {
+        let body = if s.active == 0 {
+            col()
+                .key("scroll-host")
+                .w_full()
+                .h(200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(col().key("rows").w_full().virtual_rows(
+                    6,
+                    20.0,
+                    |_: &ClosureTab, i| Cow::Owned(format!("vr-{i}")),
+                    |st: &ClosureTab, i| {
+                        if st.large_capture {
+                            let payload = [i as u8; 512];
+                            let rare_payload = [i as u8; 512];
+                            el().size(40.0, 20.0)
+                                .on_press(move |_: &mut ClosureTab| {
+                                    std::hint::black_box(payload);
+                                })
+                                .on_double_press(move |_: &mut ClosureTab| {
+                                    std::hint::black_box(rare_payload);
+                                })
+                        } else {
+                            el().size(40.0, 20.0)
+                                .on_press(|_: &mut ClosureTab| {})
+                                .on_double_press(|_: &mut ClosureTab| {})
+                        }
+                    },
+                ))
+        } else {
+            el().key("other").w_full().h(200.0).child(text("Other").key("o"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let measure_list = |large_capture: bool| -> usize {
+        let mut rt = Runtime::new(
+            ClosureTab { active: 0, large_capture },
+            list_view,
+            (320.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.commit.memo.parked.len(), 1, "virtual_rows list must park on unmount");
+        assert_eq!(rt.commit.memo.cold_bytes(), 0, "unmemoized list has 0 MemoCache cold bytes");
+        rt.commit.memo.parked.total_bytes()
+    };
+    let list_small = measure_list(false);
+    let list_large = measure_list(true);
+    assert!(
+        list_large >= list_small + 6 * 1024,
+        "unmemoized ParkedKey::List must include captured inline & rare closure heap bytes (small={list_small}, large={list_large})",
+    );
+}

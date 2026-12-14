@@ -127,6 +127,8 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) upload_prefix: paint_keep::UploadPrefixTracker,
     /// Active semantic frame snapshot recorder, populated strictly inside `Runtime::frame_snapshot`.
     pub(in crate::runtime::paint) snapshot: Option<Box<crate::runtime::paint::build::snapshot::SnapshotRecorder>>,
+    /// Scale ratio (`target_scale / env.scale`) during isolated `paint_*_at_scale` passes.
+    pub(in crate::runtime::paint) isolated_scale_ratio: Option<f32>,
     #[cfg(test)]
     pub(in crate::runtime) last_repaint_spliced: bool,
     #[cfg(test)]
@@ -169,7 +171,16 @@ impl PaintFastState {
     #[inline]
     pub(in crate::runtime) fn invalidate_idle(&mut self) {
         self.idle_stamp = None;
-        self.upload_prefix.invalidate();
+        let t = &mut self.upload_prefix;
+        // Preserve `upload_prefix` whenever the CPU stream still matches the last GPU-uploaded
+        // generation (so `latch_post_acquire_live` and idle-skip promotions keep certified
+        // prefixes), invalidating whenever the CPU stream diverged or was never tracked on GPU.
+        if t.uploaded_stream_gen == 0
+            || t.active_stream_gen != t.uploaded_stream_gen
+            || t.active_len != t.uploaded_len
+        {
+            t.invalidate();
+        }
     }
 
     #[inline]
@@ -198,6 +209,23 @@ impl PaintFastState {
         self.shape_slots = HashMap::default();
         self.painted_revs = HashMap::default();
         self.splice_scratch = Vec::new();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        self.shape_slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(NodeId, VersionedShapeSlot)>() + 1)
+            .saturating_add(
+                self.painted_revs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(NodeId, (u32, u64))>() + 1),
+            )
+            .saturating_add(
+                self.splice_scratch
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Instance>()),
+            )
     }
 
     #[inline]
@@ -482,19 +510,21 @@ impl RuntimeCore {
     }
 
     pub(super) fn splice_frame_preconditions(&self) -> bool {
-        self.quiet_splice_frame_preconditions()
+        self.paint.fast.can_reuse_keep_same_frame()
+            && self.quiet_splice_frame_preconditions()
             && !self.paint.fast.had_painted_loop
             && !self.paint.animated_icons_shown()
-            && self.paint.host_dot_cycles().is_empty()
     }
 
     /// Frame preconditions for `try_splice_dirty_versioned_shapes` on a quiet fallback draw
     /// (`Hold` -> `Live` promotion). Permits `last_build_tree_order`, `.raise()`, lifted anchors,
-    /// active painted loops, and animated icons when every spliced leaf is zero-shift (`delta == 0`)
-    /// and disjoint from `CyclePaint` slots; shifting (`delta != 0`) splices still require storage
+    /// active painted loops, animated icons, and post-build interaction/entrance mutations
+    /// (`last_build_interaction` / `last_build_landed_entrance`, which take effect on the next
+    /// frame in a normal `Live` build) when every spliced leaf is zero-shift (`delta == 0`) and
+    /// disjoint from `CyclePaint` slots; shifting (`delta != 0`) splices still require storage
     /// order and no lifted or looping passes inside `splice.rs`.
     pub(super) fn quiet_splice_frame_preconditions(&self) -> bool {
-        self.paint.fast.can_reuse_keep_same_frame() && self.loop_shape_splice_preconditions()
+        self.loop_shape_splice_preconditions()
     }
 
     /// Frame preconditions for zero-shift (`delta == 0`) in-place `VersionedShapeSlot` splicing
@@ -761,5 +791,7 @@ pub(in crate::runtime::paint) struct LoopShapePlan {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod dot_cycle_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gpu_tests;

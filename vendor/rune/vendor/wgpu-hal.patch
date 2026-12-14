@@ -37,7 +37,7 @@ index 621eea4..73f87a1 100644
          })
      }
 diff --git a/src/dx12/command.rs b/src/dx12/command.rs
-index 9e90e26..0949e9d 100644
+index 9e90e26..7d2f014 100644
 --- a/src/dx12/command.rs
 +++ b/src/dx12/command.rs
 @@ -1,6 +1,7 @@
@@ -50,7 +50,7 @@ index 9e90e26..0949e9d 100644
  use windows::{
      core::Interface as _,
      Win32::{
-@@ -19,6 +20,377 @@ use crate::{
+@@ -19,6 +20,386 @@ use crate::{
      AccelerationStructureEntries, CommandEncoder as _,
  };
 
@@ -79,6 +79,8 @@ index 9e90e26..0949e9d 100644
 +const FREE_BARRIER_BATCH_RETAIN: usize = 8;
 +/// PCI vendor ID for NVIDIA GPUs (`0x10DE`).
 +const NVIDIA_VENDOR_ID: u32 = 0x10de;
++/// PCI vendor ID for Intel GPUs (`0x8086`).
++const INTEL_VENDOR_ID: u32 = 0x8086;
 +
 +#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 +pub(super) struct AllocatorPeak {
@@ -127,7 +129,7 @@ index 9e90e26..0949e9d 100644
 +/// `ID3D12CommandAllocator`.
 +///
 +/// `ID3D12CommandAllocator::Reset` intentionally retains its high-water-mark
-+/// allocation forever. On Intel/AMD/WARP, releasing all encoder-owned
++/// allocation forever. On AMD/WARP, releasing all encoder-owned
 +/// command-list references and the allocator lets the driver return that memory
 +/// (`Queue::submit` clears its `temp_lists` scratch slot right after
 +/// `ExecuteCommandLists` returns).
@@ -137,9 +139,16 @@ index 9e90e26..0949e9d 100644
 +/// 0 bytes, and creating the replacement before dropping the old allocator
 +/// raises peak `WC32` commit (+5.6 MiB measured on RTX 5070 Ti), so
 +/// `AllocatorTrimState::for_vendor(0x10DE)` starts in [`Self::Disabled`].
++///
++/// On Intel D3D12 (`vendor_id == 0x8086`), destroying and recreating
++/// `ID3D12CommandAllocator` and clearing `free_lists` mid-session triggers
++/// `9-31 ms` synchronous WDDM `D3DKMTCreateAllocation`/`D3DKMTDestroyAllocation`
++/// stalls on Intel Gen9.5+ UMA every 16 cooled frames after any 1 Hz spike, so
++/// `AllocatorTrimState::for_vendor(0x8086)` also starts in [`Self::Disabled`].
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub(super) enum AllocatorTrimState {
-+    /// Adapter's command-allocator backing pool does not shrink on drop (NVIDIA `WC32`).
++    /// Adapter's command-allocator backing pool should not be recreated mid-session
++    /// (NVIDIA `WC32` monotonic ring, Intel UMA synchronous WDDM alloc/destroy stalls).
 +    Disabled,
 +    /// Normal steady-state or growing usage: reuse the current allocator.
 +    Steady { peak: AllocatorPeak },
@@ -174,7 +183,7 @@ index 9e90e26..0949e9d 100644
 +
 +impl AllocatorTrimState {
 +    pub(super) fn for_vendor(vendor_id: u32) -> Self {
-+        if vendor_id == NVIDIA_VENDOR_ID {
++        if matches!(vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
 +            Self::Disabled
 +        } else {
 +            Self::default()
@@ -428,15 +437,23 @@ index 9e90e26..0949e9d 100644
  fn make_box(origin: &wgt::Origin3d, size: &crate::CopyExtent) -> Direct3D12::D3D12_BOX {
      Direct3D12::D3D12_BOX {
          left: origin.x,
-@@ -75,6 +447,7 @@ impl Drop for super::CommandEncoder {
+@@ -75,20 +456,201 @@ impl Drop for super::CommandEncoder {
      fn drop(&mut self) {
          use crate::CommandEncoder;
          unsafe { self.discard_encoding() }
 +        self.close_deferred_open();
 
++        let mut retired = super::descriptor::RetiredHeaps::default();
          let mut rtv_pool = self.rtv_pool.lock();
          for handle in self.temp_rtv_handles.drain(..) {
-@@ -87,8 +460,186 @@ impl Drop for super::CommandEncoder {
+-            rtv_pool.free_handle(handle);
++            rtv_pool.free_handle_into(handle, &mut retired);
+         }
+         drop(rtv_pool);
++        drop(retired);
+
+         self.counters.command_encoders.sub(1);
+     }
  }
 
  impl super::CommandEncoder {
@@ -624,7 +641,7 @@ index 9e90e26..0949e9d 100644
          self.pass.kind = kind;
          if let Some(label) = label {
              let (wide_label, size) = self.temp.prepare_marker(label);
-@@ -103,10 +654,14 @@ impl super::CommandEncoder {
+@@ -103,10 +665,14 @@ impl super::CommandEncoder {
                  Some(self.shared.sampler_heap.heap().clone()),
              ])
          };
@@ -640,7 +657,7 @@ index 9e90e26..0949e9d 100644
          unsafe { list.SetDescriptorHeaps(&[]) };
          if self.pass.has_label {
              unsafe { list.EndEvent() };
-@@ -115,8 +670,11 @@ impl super::CommandEncoder {
+@@ -115,8 +681,11 @@ impl super::CommandEncoder {
      }
 
      unsafe fn prepare_vertex_buffers(&mut self) {
@@ -653,7 +670,7 @@ index 9e90e26..0949e9d 100644
              let index = self.pass.dirty_vertex_buffers.trailing_zeros();
              self.pass.dirty_vertex_buffers ^= 1 << index;
              unsafe {
-@@ -188,8 +746,14 @@ impl super::CommandEncoder {
+@@ -188,8 +757,14 @@ impl super::CommandEncoder {
      fn update_root_elements(&mut self) {
          use super::PassKind as Pk;
 
@@ -669,7 +686,7 @@ index 9e90e26..0949e9d 100644
              let index = self.pass.dirty_root_elements.trailing_zeros();
              self.pass.dirty_root_elements ^= 1 << index;
 
-@@ -383,70 +947,189 @@ impl super::CommandEncoder {
+@@ -383,70 +958,189 @@ impl super::CommandEncoder {
 
          (t, buffer)
      }
@@ -820,10 +837,10 @@ index 9e90e26..0949e9d 100644
          }
 +    }
 +}
-
++
 +impl crate::CommandEncoder for super::CommandEncoder {
 +    type A = super::Api;
-+
+
 +    unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
 +        debug_assert!(matches!(self.encoding, EncodingState::Idle));
          // Ensure clean state even if the last encoding did not complete normally.
@@ -902,7 +919,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
-@@ -494,14 +1177,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -494,14 +1188,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          }
 
@@ -918,7 +935,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn transition_textures<'a, T>(&mut self, barriers: T)
-@@ -593,26 +1269,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -593,26 +1280,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          }
 
@@ -956,7 +973,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn copy_buffer_to_buffer<T>(
-@@ -623,8 +1301,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -623,8 +1312,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
      ) where
          T: Iterator<Item = crate::BufferCopy>,
      {
@@ -970,7 +987,7 @@ index 9e90e26..0949e9d 100644
              unsafe {
                  list.CopyBufferRegion(
                      &dst.resource,
-@@ -634,6 +1316,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -634,6 +1327,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      r.size.get(),
                  )
              };
@@ -981,7 +998,7 @@ index 9e90e26..0949e9d 100644
          }
      }
 
-@@ -646,9 +1332,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -646,9 +1343,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
      ) where
          T: Iterator<Item = crate::TextureCopy>,
      {
@@ -997,7 +1014,7 @@ index 9e90e26..0949e9d 100644
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
                  Type: Direct3D12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-@@ -664,18 +1355,70 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -664,18 +1366,70 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  },
              };
 
@@ -1079,7 +1096,7 @@ index 9e90e26..0949e9d 100644
          }
      }
 
-@@ -688,8 +1431,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -688,8 +1442,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          T: Iterator<Item = crate::BufferTextureCopy>,
      {
          let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
@@ -1092,7 +1109,7 @@ index 9e90e26..0949e9d 100644
              let is_offset_aligned = naive_copy_region.buffer_layout.offset % offset_alignment == 0;
              let (final_copy_region, src) = if is_offset_aligned {
                  (naive_copy_region, src)
-@@ -715,7 +1462,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -715,7 +1473,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  (intermediate_to_dst_region, intermediate_buf)
              };
 
@@ -1101,7 +1118,7 @@ index 9e90e26..0949e9d 100644
 
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-@@ -744,7 +1491,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -744,7 +1502,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      Some(&src_box),
                  )
              };
@@ -1111,7 +1128,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn copy_texture_to_buffer<T>(
-@@ -760,7 +1509,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -760,7 +1520,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                              src: &super::Texture,
                              dst: &super::Buffer,
                              r: crate::BufferTextureCopy| {
@@ -1120,7 +1137,7 @@ index 9e90e26..0949e9d 100644
 
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-@@ -781,11 +1530,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -781,11 +1541,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe {
                  list.CopyTextureRegion(&dst_location, 0, 0, 0, &src_location, Some(&src_box))
              };
@@ -1136,7 +1153,7 @@ index 9e90e26..0949e9d 100644
              let is_offset_aligned = r.buffer_layout.offset % offset_alignment == 0;
              if is_offset_aligned {
                  copy_aligned(self, src, dst, r)
-@@ -816,24 +1569,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -816,24 +1580,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn begin_query(&mut self, set: &super::QuerySet, index: u32) {
@@ -1175,7 +1192,7 @@ index 9e90e26..0949e9d 100644
                  &set.raw,
                  Direct3D12::D3D12_QUERY_TYPE_TIMESTAMP,
                  index,
-@@ -845,9 +1607,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -845,9 +1618,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          acceleration_structure: &super::AccelerationStructure,
          buf: &super::Buffer,
      ) {
@@ -1190,7 +1207,7 @@ index 9e90e26..0949e9d 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -874,8 +1639,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -874,8 +1650,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          offset: wgt::BufferAddress,
          _stride: wgt::BufferSize,
      ) {
@@ -1203,7 +1220,7 @@ index 9e90e26..0949e9d 100644
                  &set.raw,
                  set.raw_ty,
                  range.start,
-@@ -893,6 +1661,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -893,6 +1672,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
          desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
      ) -> Result<(), crate::DeviceError> {
          unsafe { self.begin_pass(super::PassKind::Render, desc.label) };
@@ -1213,7 +1230,7 @@ index 9e90e26..0949e9d 100644
 
          // Start timestamp if any (before all other commands but after debug marker)
          if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
-@@ -950,7 +1721,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -950,7 +1732,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          });
 
@@ -1222,7 +1239,7 @@ index 9e90e26..0949e9d 100644
          unsafe {
              list.OMSetRenderTargets(
                  desc.color_attachments.len() as u32,
-@@ -1044,7 +1815,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1044,7 +1826,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
      unsafe fn end_render_pass(&mut self) {
          if !self.pass.resolves.is_empty() {
@@ -1234,7 +1251,7 @@ index 9e90e26..0949e9d 100644
              self.temp.barriers.clear();
 
              // All the targets are expected to be in `COLOR_TARGET` state,
-@@ -1214,29 +1988,40 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1214,29 +1999,40 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn insert_debug_marker(&mut self, label: &str) {
@@ -1281,7 +1298,7 @@ index 9e90e26..0949e9d 100644
 
          if self.pass.layout.signature != pipeline.layout.signature {
              // D3D12 requires full reset on signature change
-@@ -1274,7 +2059,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1274,7 +2070,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
              Format: auxil::dxgi::conv::map_index_format(format),
          };
 
@@ -1292,7 +1309,7 @@ index 9e90e26..0949e9d 100644
      }
      unsafe fn set_vertex_buffer<'a>(
          &mut self,
-@@ -1288,6 +2075,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1288,6 +2086,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn set_viewport(&mut self, rect: &crate::Rect<f32>, depth_range: Range<f32>) {
@@ -1302,7 +1319,7 @@ index 9e90e26..0949e9d 100644
          let raw_vp = Direct3D12::D3D12_VIEWPORT {
              TopLeftX: rect.x,
              TopLeftY: rect.y,
-@@ -1296,32 +2086,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1296,32 +2097,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
              MinDepth: depth_range.start,
              MaxDepth: depth_range.end,
          };
@@ -1346,7 +1363,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn draw(
-@@ -1332,13 +2119,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1332,13 +2130,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
          instance_count: u32,
      ) {
          unsafe { self.prepare_draw(first_vertex as i32, first_instance) };
@@ -1369,7 +1386,7 @@ index 9e90e26..0949e9d 100644
          }
      }
      unsafe fn draw_indexed(
-@@ -1350,14 +2139,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1350,14 +2150,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
          instance_count: u32,
      ) {
          unsafe { self.prepare_draw(base_vertex, first_instance) };
@@ -1394,7 +1411,7 @@ index 9e90e26..0949e9d 100644
          }
      }
      unsafe fn draw_mesh_tasks(
-@@ -1367,8 +2158,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1367,8 +2169,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
          group_count_z: u32,
      ) {
          self.prepare_dispatch([group_count_x, group_count_y, group_count_z]);
@@ -1407,7 +1424,7 @@ index 9e90e26..0949e9d 100644
          unsafe {
              cmd_list6.DispatchMesh(group_count_x, group_count_y, group_count_z);
          }
-@@ -1393,16 +2186,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1393,16 +2197,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe { self.prepare_draw(0, 0) };
          }
 
@@ -1429,7 +1446,7 @@ index 9e90e26..0949e9d 100644
                  cmd_signature,
                  draw_count,
                  &buffer.resource,
-@@ -1432,16 +2228,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1432,16 +2239,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe { self.prepare_draw(0, 0) };
          }
 
@@ -1451,7 +1468,7 @@ index 9e90e26..0949e9d 100644
                  cmd_signature,
                  draw_count,
                  &buffer.resource,
-@@ -1458,9 +2257,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1458,9 +2268,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          draw_count: u32,
      ) {
          self.prepare_dispatch([0; 3]);
@@ -1466,7 +1483,7 @@ index 9e90e26..0949e9d 100644
              panic!("Feature `MESH_SHADING` not enabled");
          };
          unsafe {
-@@ -1476,15 +2277,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1476,15 +2288,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          unsafe { self.prepare_draw(0, 0) };
@@ -1493,7 +1510,7 @@ index 9e90e26..0949e9d 100644
          }
      }
      unsafe fn draw_indexed_indirect_count(
-@@ -1496,15 +2299,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1496,15 +2310,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          unsafe { self.prepare_draw(0, 0) };
@@ -1520,7 +1537,7 @@ index 9e90e26..0949e9d 100644
          }
      }
      unsafe fn draw_mesh_tasks_indirect_count(
-@@ -1516,9 +2321,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1516,9 +2332,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          self.prepare_dispatch([0; 3]);
@@ -1535,7 +1552,7 @@ index 9e90e26..0949e9d 100644
              panic!("Feature `MESH_SHADING` not enabled");
          };
          unsafe {
-@@ -1558,7 +2365,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1558,7 +2376,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn set_compute_pipeline(&mut self, pipeline: &super::ComputePipeline) {
@@ -1546,7 +1563,7 @@ index 9e90e26..0949e9d 100644
 
          if self.pass.layout.signature != pipeline.layout.signature {
              // D3D12 requires full reset on signature change
-@@ -1571,7 +2380,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1571,7 +2391,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
      unsafe fn dispatch_workgroups(&mut self, count @ [x, y, z]: [u32; 3]) {
          self.prepare_dispatch(count);
@@ -1557,7 +1574,7 @@ index 9e90e26..0949e9d 100644
      }
 
      unsafe fn dispatch_workgroups_indirect(
-@@ -1592,16 +2403,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1592,16 +2414,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              self.prepare_dispatch([0; 3]);
          }
 
@@ -1579,7 +1596,7 @@ index 9e90e26..0949e9d 100644
                  cmd_signature,
                  1,
                  &buffer.resource,
-@@ -1626,11 +2440,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1626,11 +2451,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
              >,
          >,
      {
@@ -1596,7 +1613,7 @@ index 9e90e26..0949e9d 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1794,10 +2611,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1794,10 +2622,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
          &mut self,
          _barriers: crate::AccelerationStructureBarrier,
      ) {
@@ -1612,7 +1629,7 @@ index 9e90e26..0949e9d 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1820,9 +2640,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1820,9 +2651,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          dst: &super::AccelerationStructure,
          copy: wgt::AccelerationStructureCopy,
      ) {
@@ -1627,7 +1644,7 @@ index 9e90e26..0949e9d 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1866,3 +2689,864 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1866,3 +2700,891 @@ impl crate::CommandEncoder for super::CommandEncoder {
          unreachable!("Ray tracing pipelines not supported")
      }
  }
@@ -1930,8 +1947,8 @@ index 9e90e26..0949e9d 100644
 +        let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
 +            return;
 +        };
-+        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`).
-+        if encoder.shared.vendor_id == NVIDIA_VENDOR_ID {
++        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`) and Intel (`0x8086`).
++        if matches!(encoder.shared.vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
 +            return;
 +        }
 +
@@ -2087,8 +2104,8 @@ index 9e90e26..0949e9d 100644
 +        let Some((_instance, open, mut encoder)) = open_test_encoder() else {
 +            return;
 +        };
-+        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`).
-+        if encoder.shared.vendor_id == NVIDIA_VENDOR_ID {
++        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`) and Intel (`0x8086`).
++        if matches!(encoder.shared.vendor_id, NVIDIA_VENDOR_ID | INTEL_VENDOR_ID) {
 +            return;
 +        }
 +
@@ -2176,27 +2193,54 @@ index 9e90e26..0949e9d 100644
 +    }
 +
 +    #[test]
-+    fn allocator_trim_disabled_on_nvidia_enabled_elsewhere() {
-+        let mut nv = AllocatorTrimState::for_vendor(NVIDIA_VENDOR_ID);
-+        assert_eq!(nv, AllocatorTrimState::Disabled);
-+        assert_eq!(
-+            nv.step(AllocatorTrimEvent::Reset(stats(64, 4096))),
-+            AllocatorTrimEffect::ResetInPlace
-+        );
-+        for _ in 0..(COOLDOWN_RESETS * 2) {
++    fn allocator_trim_disabled_on_nvidia_and_intel_enabled_elsewhere() {
++        for vendor in [NVIDIA_VENDOR_ID, INTEL_VENDOR_ID] {
++            let mut state = AllocatorTrimState::for_vendor(vendor);
 +            assert_eq!(
-+                nv.step(AllocatorTrimEvent::Reset(stats(1, 1))),
++                state,
++                AllocatorTrimState::Disabled,
++                "vendor 0x{vendor:04x} should start with allocator trimming disabled"
++            );
++            assert_eq!(
++                state.step(AllocatorTrimEvent::Reset(stats(64, 4096))),
 +                AllocatorTrimEffect::ResetInPlace
 +            );
++            for _ in 0..(COOLDOWN_RESETS * 2) {
++                assert_eq!(
++                    state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
++                    AllocatorTrimEffect::ResetInPlace
++                );
++            }
++            assert_eq!(state, AllocatorTrimState::Disabled);
 +        }
-+        assert_eq!(nv, AllocatorTrimState::Disabled);
 +
-+        for vendor in [0x8086_u32, 0x1002, 0x1414, 0x0000] {
++        for vendor in [0x1002_u32, 0x1414, 0x0000] {
++            let mut state = AllocatorTrimState::for_vendor(vendor);
 +            assert_eq!(
-+                AllocatorTrimState::for_vendor(vendor),
++                state,
 +                AllocatorTrimState::default(),
 +                "vendor 0x{vendor:04x} should keep allocator trimming enabled"
 +            );
++            assert_eq!(
++                state.step(AllocatorTrimEvent::Reset(stats(64, 4096))),
++                AllocatorTrimEffect::ResetInPlace
++            );
++            assert!(matches!(state, AllocatorTrimState::Steady { .. }));
++            for cool in 1..COOLDOWN_RESETS {
++                assert_eq!(
++                    state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
++                    AllocatorTrimEffect::ResetInPlace
++                );
++                assert!(matches!(
++                    state,
++                    AllocatorTrimState::Cooling { cool_resets, .. } if cool_resets == cool
++                ));
++            }
++            assert_eq!(
++                state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
++                AllocatorTrimEffect::RecreateAllocator
++            );
++            assert!(matches!(state, AllocatorTrimState::Recreating { .. }));
 +        }
 +    }
 +
@@ -2506,7 +2550,7 @@ index 46ef3da..035f9bd 100644
                      crate::SurfaceError::Other("Error loading dcomp.dll")
                  })
 diff --git a/src/dx12/descriptor.rs b/src/dx12/descriptor.rs
-index f57ba46..6b08c80 100644
+index f57ba46..0f7d196 100644
 --- a/src/dx12/descriptor.rs
 +++ b/src/dx12/descriptor.rs
 @@ -37,6 +37,10 @@ pub(super) struct GeneralHeap {
@@ -2563,8 +2607,128 @@ index f57ba46..6b08c80 100644
      }
  }
 
+@@ -172,6 +191,10 @@ impl FixedSizeHeap {
+     fn is_full(&self) -> bool {
+         self.availability == 0
+     }
++
++    fn is_empty(&self) -> bool {
++        self.availability == !0
++    }
+ }
+
+ #[derive(Clone, Copy)]
+@@ -234,15 +257,97 @@ impl CpuPool {
+         Ok(handle)
+     }
+
+-    pub(super) fn free_handle(&mut self, handle: Handle) {
++    /// Rune: frees `handle` and returns any popped surplus trailing empty heaps (keeping a 1-heap
++    /// warm floor) so callers drop COM `ID3D12DescriptorHeap` handles strictly after releasing the
++    /// `CpuPool` mutex.
++    #[must_use = "drop retired heaps after releasing the CpuPool mutex"]
++    pub(super) fn free_handle(&mut self, handle: Handle) -> RetiredHeaps {
++        let mut retired = RetiredHeaps::default();
++        self.free_handle_into(handle, &mut retired);
++        retired
++    }
++
++    pub(super) fn free_handle_into(&mut self, handle: Handle, retired: &mut RetiredHeaps) {
+         self.heaps[handle.heap_index].free_handle(handle.raw);
+         self.available_heap_indices.insert(handle.heap_index);
++        // Rune: pop surplus trailing empty heaps (keeping a 1-heap warm floor) so peak
++        // descriptor bursts do not hold COM ID3D12DescriptorHeaps and Vec capacity permanently.
++        let mut popped = false;
++        while self.heaps.len() > 1 && self.heaps.last().is_some_and(FixedSizeHeap::is_empty) {
++            let last = self.heaps.len() - 1;
++            if let Some(heap) = self.heaps.pop() {
++                retired.push(heap);
++            }
++            self.available_heap_indices.remove(last);
++            popped = true;
++        }
++        if popped {
++            let len = self.heaps.len();
++            let cap = self.heaps.capacity();
++            if cap >= 8 && len.saturating_mul(4) <= cap {
++                self.heaps.shrink_to(len.saturating_mul(2).max(4));
++            }
++        }
++    }
++}
++
++/// Rune: trailing empty descriptor heaps popped under `CpuPool`'s mutex so callers drop the
++/// underlying COM `ID3D12DescriptorHeap` handles outside the lock (zero heap allocation for 0 or 1
++/// retired heap).
++#[derive(Default)]
++pub(super) struct RetiredHeaps {
++    first: Option<FixedSizeHeap>,
++    rest: Vec<FixedSizeHeap>,
++}
++
++impl RetiredHeaps {
++    fn push(&mut self, heap: FixedSizeHeap) {
++        if self.first.is_none() {
++            self.first = Some(heap);
++        } else {
++            self.rest.push(heap);
++        }
++    }
++}
++
++/// Rune: retained `CpuHeapInner::stage` capacity floor after clearing a bind-group upload batch.
++const CPU_HEAP_STAGE_RETAIN_CAPACITY: usize = 64;
++
++/// Rune: thin `Vec` wrapper for `CpuHeapInner::stage` that applies 4x/2x hysteresis `shrink_to`
++/// on `clear()` so peak descriptor bursts do not retain oversized staging buffers permanently.
++pub(super) struct StageVec(Vec<Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>);
++
++impl StageVec {
++    const fn new() -> Self {
++        Self(Vec::new())
++    }
++
++    pub(super) fn clear(&mut self) {
++        let used = self.0.len();
++        self.0.clear();
++        let shrink_trigger = used.saturating_mul(4).max(CPU_HEAP_STAGE_RETAIN_CAPACITY);
++        if self.0.capacity() > shrink_trigger {
++            self.0
++                .shrink_to(used.saturating_mul(2).max(CPU_HEAP_STAGE_RETAIN_CAPACITY));
++        }
++    }
++
++    pub(super) fn push(&mut self, handle: Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE) {
++        self.0.push(handle);
++    }
++
++    pub(super) fn len(&self) -> usize {
++        self.0.len()
++    }
++
++    pub(super) fn as_ptr(&self) -> *const Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE {
++        self.0.as_ptr()
+     }
+ }
+
+ pub(super) struct CpuHeapInner {
+     pub _raw: Direct3D12::ID3D12DescriptorHeap,
+-    pub stage: Vec<Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>,
++    pub stage: StageVec,
+ }
+
+ pub(super) struct CpuHeap {
+@@ -276,7 +381,7 @@ impl CpuHeap {
+         Ok(Self {
+             inner: Mutex::new(CpuHeapInner {
+                 _raw: raw,
+-                stage: Vec::new(),
++                stage: StageVec::new(),
+             }),
+             start,
+             handle_size,
 diff --git a/src/dx12/device.rs b/src/dx12/device.rs
-index 63fb313..d41c26b 100644
+index 63fb313..28dd632 100644
 --- a/src/dx12/device.rs
 +++ b/src/dx12/device.rs
 @@ -1,8 +1,8 @@
@@ -2957,7 +3121,58 @@ index 63fb313..d41c26b 100644
          })
      }
 
-@@ -825,8 +1017,13 @@ impl crate::Device for super::Device {
+@@ -720,25 +912,37 @@ impl crate::Device for super::Device {
+
+     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
+         if view.handle_srv.is_some() || view.handle_uav.is_some() {
+-            let mut pool = self.srv_uav_pool.lock();
+-            if let Some(handle) = view.handle_srv {
+-                pool.free_handle(handle);
+-            }
+-            if let Some(handle) = view.handle_uav {
+-                pool.free_handle(handle);
++            let mut retired = descriptor::RetiredHeaps::default();
++            {
++                let mut pool = self.srv_uav_pool.lock();
++                if let Some(handle) = view.handle_srv {
++                    pool.free_handle_into(handle, &mut retired);
++                }
++                if let Some(handle) = view.handle_uav {
++                    pool.free_handle_into(handle, &mut retired);
++                }
+             }
++            drop(retired);
+         }
+         if let Some(handle) = view.handle_rtv {
+-            self.rtv_pool.lock().free_handle(handle);
++            let retired = {
++                let mut pool = self.rtv_pool.lock();
++                pool.free_handle(handle)
++            };
++            drop(retired);
+         }
+         if view.handle_dsv_ro.is_some() || view.handle_dsv_rw.is_some() {
+-            let mut pool = self.dsv_pool.lock();
+-            if let Some(handle) = view.handle_dsv_ro {
+-                pool.free_handle(handle);
+-            }
+-            if let Some(handle) = view.handle_dsv_rw {
+-                pool.free_handle(handle);
++            let mut retired = descriptor::RetiredHeaps::default();
++            {
++                let mut pool = self.dsv_pool.lock();
++                if let Some(handle) = view.handle_dsv_ro {
++                    pool.free_handle_into(handle, &mut retired);
++                }
++                if let Some(handle) = view.handle_dsv_rw {
++                    pool.free_handle_into(handle, &mut retired);
++                }
+             }
++            drop(retired);
+         }
+
+         self.counters.texture_views.sub(1);
+@@ -825,8 +1029,13 @@ impl crate::Device for super::Device {
              temp_rtv_handles: Vec::new(),
              intermediate_copy_bufs: Vec::new(),
              null_rtv_handle: self.null_rtv_handle,
@@ -2972,7 +3187,7 @@ index 63fb313..d41c26b 100644
              pass: super::PassState::new(),
              temp: super::Temp::default(),
              end_of_pass_timer_query: None,
-@@ -1760,41 +1957,7 @@ impl crate::Device for super::Device {
+@@ -1760,41 +1969,7 @@ impl crate::Device for super::Device {
          }
 
          let sampler_index_buffer = if !sampler_indexes.is_empty() {
@@ -3015,7 +3230,7 @@ index 63fb313..d41c26b 100644
 
              let srv_desc = Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC {
                  Format: Dxgi::Common::DXGI_FORMAT_UNKNOWN,
-@@ -1816,27 +1979,35 @@ impl crate::Device for super::Device {
+@@ -1816,27 +1991,35 @@ impl crate::Device for super::Device {
 
              unsafe {
                  self.raw
@@ -3056,7 +3271,7 @@ index 63fb313..d41c26b 100644
              }
              None => None,
          };
-@@ -1856,8 +2027,7 @@ impl crate::Device for super::Device {
+@@ -1856,8 +2039,7 @@ impl crate::Device for super::Device {
          }
 
          if let Some(sampler_buffer) = group.sampler_index_buffer {
@@ -3066,7 +3281,7 @@ index 63fb313..d41c26b 100644
          }
 
          self.counters.bind_groups.sub(1);
-@@ -2163,7 +2333,11 @@ impl crate::Device for super::Device {
+@@ -2163,7 +2345,11 @@ impl crate::Device for super::Device {
                  let mut stream = stream_desc.to_stream();
                  unsafe {
                      profiling::scope!("ID3D12Device2::CreatePipelineState");
@@ -3079,7 +3294,7 @@ index 63fb313..d41c26b 100644
                          crate::PipelineError::Linkage(shader_stages, err.to_string())
                      })?
                  }
-@@ -2171,7 +2345,11 @@ impl crate::Device for super::Device {
+@@ -2171,7 +2357,11 @@ impl crate::Device for super::Device {
                  unsafe {
                      // Safety: `stream_desc` entirely outlives the `desc`.
                      let desc = stream_desc.to_graphics_pipeline_descriptor();
@@ -3092,7 +3307,7 @@ index 63fb313..d41c26b 100644
                          crate::PipelineError::Linkage(shader_stages, err.to_string())
                      })?
                  }
-@@ -2208,6 +2386,7 @@ impl crate::Device for super::Device {
+@@ -2208,6 +2398,7 @@ impl crate::Device for super::Device {
 
          let pair = {
              profiling::scope!("ID3D12Device::CreateComputePipelineState");
@@ -3100,7 +3315,7 @@ index 63fb313..d41c26b 100644
              unsafe {
                  self.raw.CreateComputePipelineState(
                      &Direct3D12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
-@@ -2346,7 +2525,7 @@ impl crate::Device for super::Device {
+@@ -2346,7 +2537,7 @@ impl crate::Device for super::Device {
 
          self.counters.fences.add(1);
 
@@ -3109,7 +3324,7 @@ index 63fb313..d41c26b 100644
      }
      unsafe fn destroy_fence(&self, _fence: super::Fence) {
          self.counters.fences.sub(1);
-@@ -2356,7 +2535,7 @@ impl crate::Device for super::Device {
+@@ -2356,7 +2547,7 @@ impl crate::Device for super::Device {
          &self,
          fence: &super::Fence,
      ) -> Result<crate::FenceValue, crate::DeviceError> {
@@ -3118,7 +3333,7 @@ index 63fb313..d41c26b 100644
      }
      unsafe fn wait(
          &self,
-@@ -2367,7 +2546,8 @@ impl crate::Device for super::Device {
+@@ -2367,7 +2558,8 @@ impl crate::Device for super::Device {
          let timeout = timeout.unwrap_or(Duration::MAX);
 
          // We first check if the fence has already reached the value we're waiting for.
@@ -3128,7 +3343,7 @@ index 63fb313..d41c26b 100644
          if fence_value >= value {
              return Ok(true);
          }
-@@ -2408,17 +2588,23 @@ impl crate::Device for super::Device {
+@@ -2408,17 +2600,23 @@ impl crate::Device for super::Device {
 
              log::trace!("Waiting for fence value {value} for {remaining_wait_duration:?}");
 
@@ -3156,7 +3371,7 @@ index 63fb313..d41c26b 100644
                  Foundation::WAIT_TIMEOUT => {
                      log::trace!("Wait timed out!");
                      break Ok(false);
-@@ -2429,7 +2615,10 @@ impl crate::Device for super::Device {
+@@ -2429,7 +2627,10 @@ impl crate::Device for super::Device {
                  }
              };
 
@@ -3168,7 +3383,7 @@ index 63fb313..d41c26b 100644
              log::trace!("Wait complete! Fence actual value: {fence_value}");
 
              if fence_value >= value {
-@@ -2689,3 +2878,110 @@ impl crate::Device for super::Device {
+@@ -2689,3 +2890,110 @@ impl crate::Device for super::Device {
          Ok(())
      }
  }
@@ -3346,7 +3561,7 @@ index fdb63bc..90f0874 100644
 +    }
 +}
 diff --git a/src/dx12/mod.rs b/src/dx12/mod.rs
-index 285d635..187ae05 100644
+index 285d635..43bc843 100644
 --- a/src/dx12/mod.rs
 +++ b/src/dx12/mod.rs
 @@ -92,7 +92,14 @@ mod suballocation;
@@ -3778,7 +3993,7 @@ index 285d635..187ae05 100644
  }
 
  unsafe impl Send for DeviceShared {}
-@@ -781,6 +1138,10 @@ pub struct Device {
+@@ -781,13 +1138,21 @@ pub struct Device {
      mem_allocator: Allocator,
      compiler_container: Arc<shader_compilation::CompilerContainer>,
      shader_cache: Mutex<ShaderCache>,
@@ -3789,7 +4004,19 @@ index 285d635..187ae05 100644
      counters: Arc<wgt::HalCounters>,
      limits: wgt::Limits,
  }
-@@ -802,14 +1163,223 @@ impl Drop for Device {
+
+ impl Drop for Device {
+     fn drop(&mut self) {
+-        self.rtv_pool.lock().free_handle(self.null_rtv_handle);
++        let retired = {
++            let mut pool = self.rtv_pool.lock();
++            pool.free_handle(self.null_rtv_handle)
++        };
++        drop(retired);
+         if self
+             .shared
+             .private_caps
+@@ -802,14 +1167,223 @@ impl Drop for Device {
  unsafe impl Send for Device {}
  unsafe impl Sync for Device {}
 
@@ -4013,7 +4240,7 @@ index 285d635..187ae05 100644
  }
 
  impl Queue {
-@@ -861,12 +1431,15 @@ unsafe impl Sync for Queue {}
+@@ -861,12 +1435,15 @@ unsafe impl Sync for Queue {}
  struct Temp {
      marker: Vec<u16>,
      barriers: Vec<Direct3D12::D3D12_RESOURCE_BARRIER>,
@@ -4029,7 +4256,7 @@ index 285d635..187ae05 100644
      }
  }
 
-@@ -991,8 +1564,25 @@ pub struct CommandEncoder {
+@@ -991,8 +1568,25 @@ pub struct CommandEncoder {
      intermediate_copy_bufs: Vec<Buffer>,
 
      null_rtv_handle: descriptor::Handle,
@@ -4057,7 +4284,7 @@ index 285d635..187ae05 100644
      pass: PassState,
      temp: Temp,
 
-@@ -1015,9 +1605,26 @@ impl fmt::Debug for CommandEncoder {
+@@ -1015,9 +1609,26 @@ impl fmt::Debug for CommandEncoder {
      }
  }
 
@@ -4085,7 +4312,7 @@ index 285d635..187ae05 100644
  }
 
  impl crate::DynCommandBuffer for CommandBuffer {}
-@@ -1060,6 +1667,13 @@ impl crate::BufferBinding<'_, Buffer> {
+@@ -1060,6 +1671,13 @@ impl crate::BufferBinding<'_, Buffer> {
      }
  }
 
@@ -4099,7 +4326,7 @@ index 285d635..187ae05 100644
  #[derive(Debug)]
  pub struct Texture {
      resource: Direct3D12::ID3D12Resource,
-@@ -1074,6 +1688,9 @@ pub struct Texture {
+@@ -1074,6 +1692,9 @@ pub struct Texture {
      /// importers wrapping one plane of a multi-plane DXGI resource as a
      /// single-plane wgpu texture.
      plane_slice_override: Option<u32>,
@@ -4109,7 +4336,7 @@ index 285d635..187ae05 100644
  }
 
  impl Texture {
-@@ -1120,6 +1737,28 @@ impl Texture {
+@@ -1120,6 +1741,28 @@ impl Texture {
      pub(super) fn plane_slice_override(&self) -> Option<u32> {
          self.plane_slice_override
      }
@@ -4138,7 +4365,7 @@ index 285d635..187ae05 100644
  }
 
  impl crate::DynTexture for Texture {}
-@@ -1209,6 +1848,8 @@ unsafe impl Sync for QuerySet {}
+@@ -1209,6 +1852,8 @@ unsafe impl Sync for QuerySet {}
  #[derive(Debug)]
  pub struct Fence {
      raw: Direct3D12::ID3D12Fence,
@@ -4147,7 +4374,7 @@ index 285d635..187ae05 100644
  }
 
  impl crate::DynFence for Fence {}
-@@ -1240,6 +1881,7 @@ enum DynamicBuffer {
+@@ -1240,6 +1885,7 @@ enum DynamicBuffer {
 
  #[derive(Debug)]
  struct SamplerIndexBuffer {
@@ -4155,7 +4382,7 @@ index 285d635..187ae05 100644
      buffer: Direct3D12::ID3D12Resource,
      allocation: suballocation::Allocation,
  }
-@@ -1247,7 +1889,7 @@ struct SamplerIndexBuffer {
+@@ -1247,7 +1893,7 @@ struct SamplerIndexBuffer {
  #[derive(Debug)]
  pub struct BindGroup {
      handle_views: Option<descriptor::DualHandle>,
@@ -4164,7 +4391,7 @@ index 285d635..187ae05 100644
      dynamic_buffers: Vec<DynamicBuffer>,
  }
 
-@@ -1466,6 +2108,47 @@ fn map_surface_color_space(
+@@ -1466,6 +2112,47 @@ fn map_surface_color_space(
      }
  }
 
@@ -4212,7 +4439,7 @@ index 285d635..187ae05 100644
  impl crate::Surface for Surface {
      type A = Api;
 
-@@ -1474,16 +2157,9 @@ impl crate::Surface for Surface {
+@@ -1474,16 +2161,9 @@ impl crate::Surface for Surface {
          device: &Device,
          config: &crate::SurfaceConfiguration,
      ) -> Result<(), crate::SurfaceError> {
@@ -4232,7 +4459,7 @@ index 285d635..187ae05 100644
 
          // While `configure`s contract ensures that no work on the GPU's main queues
          // are in flight, we still need to wait for the present queue to be idle.
-@@ -1500,7 +2176,17 @@ impl crate::Surface for Surface {
+@@ -1500,7 +2180,17 @@ impl crate::Surface for Surface {
          // For high latency extra buffers seems excessive, so go with a minimum of 3 and beyond that add 1.
          let swap_chain_buffer = (config.maximum_frame_latency + 1).min(16);
 
@@ -4251,7 +4478,7 @@ index 285d635..187ae05 100644
              //Note: this path doesn't properly re-initialize all of the things
              Some(sc) => {
                  let raw = unsafe { sc.release_resources() };
-@@ -1535,13 +2221,23 @@ impl crate::Surface for Surface {
+@@ -1535,13 +2225,23 @@ impl crate::Surface for Surface {
                      BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
                      BufferCount: swap_chain_buffer,
                      Scaling: Dxgi::DXGI_SCALING_STRETCH,
@@ -4276,7 +4503,7 @@ index 285d635..187ae05 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForComposition");
                          unsafe {
                              self.factory.CreateSwapChainForComposition(
-@@ -1555,19 +2251,24 @@ impl crate::Surface for Surface {
+@@ -1555,19 +2255,24 @@ impl crate::Surface for Surface {
                          profiling::scope!(
                              "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
                          );
@@ -4310,7 +4537,7 @@ index 285d635..187ae05 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
                          unsafe {
                              self.factory.CreateSwapChainForHwnd(
-@@ -1700,8 +2401,10 @@ impl crate::Surface for Surface {
+@@ -1700,8 +2405,10 @@ impl crate::Surface for Surface {
              waitable,
              acquired_count: 0,
              present_mode: config.present_mode,
@@ -4321,7 +4548,7 @@ index 285d635..187ae05 100644
          });
 
          Ok(())
-@@ -1755,6 +2458,7 @@ impl crate::Surface for Surface {
+@@ -1755,6 +2462,7 @@ impl crate::Surface for Surface {
                  sc.format.theoretical_memory_footprint(sc.size),
              ),
              plane_slice_override: None,
@@ -4329,7 +4556,7 @@ index 285d635..187ae05 100644
          };
          Ok(crate::AcquiredSurfaceTexture {
              texture,
-@@ -1768,6 +2472,34 @@ impl crate::Surface for Surface {
+@@ -1768,6 +2476,34 @@ impl crate::Surface for Surface {
      }
  }
 
@@ -4364,7 +4591,7 @@ index 285d635..187ae05 100644
  impl crate::Queue for Queue {
      type A = Api;
 
-@@ -1777,12 +2509,20 @@ impl crate::Queue for Queue {
+@@ -1777,12 +2513,20 @@ impl crate::Queue for Queue {
          _surface_textures: &[&Texture],
          (signal_fence, signal_value): (&Fence, crate::FenceValue),
      ) -> Result<(), crate::DeviceError> {
@@ -4389,7 +4616,7 @@ index 285d635..187ae05 100644
          // Drain caller-staged waits before ExecuteCommandLists so the
          // GPU queue blocks on each foreign signal before running our
          // command lists. D3D12 queue commands are FIFO - Wait calls
-@@ -1790,25 +2530,198 @@ impl crate::Queue for Queue {
+@@ -1790,25 +2534,198 @@ impl crate::Queue for Queue {
          {
              let mut waits = self.pending_waits.lock();
              for (fence, value) in waits.drain(..) {
@@ -4594,7 +4821,7 @@ index 285d635..187ae05 100644
              }
          }
 
-@@ -1838,9 +2751,24 @@ impl crate::Queue for Queue {
+@@ -1838,9 +2755,24 @@ impl crate::Queue for Queue {
          };
 
          profiling::scope!("IDXGISwapchain3::Present");
@@ -4622,7 +4849,7 @@ index 285d635..187ae05 100644
 
          Ok(())
      }
-@@ -1851,18 +2779,52 @@ impl crate::Queue for Queue {
+@@ -1851,18 +2783,52 @@ impl crate::Queue for Queue {
      }
 
      unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
@@ -4919,7 +5146,7 @@ index 89c7dc4..f50410e 100644
 +    }
 +}
 diff --git a/src/gles/adapter.rs b/src/gles/adapter.rs
-index 47b8115..eb04cdd 100644
+index 47b8115..de2a31c 100644
 --- a/src/gles/adapter.rs
 +++ b/src/gles/adapter.rs
 @@ -1,5 +1,5 @@
@@ -4929,7 +5156,78 @@ index 47b8115..eb04cdd 100644
 
  use glow::HasContext;
  use parking_lot::Mutex;
-@@ -726,6 +726,12 @@ impl super::Adapter {
+@@ -141,18 +141,27 @@ impl super::Adapter {
+             "v3d",
+             "apple m", // all apple m are integrated
+         ];
+-        let strings_that_imply_cpu = ["mesa offscreen", "swiftshader", "llvmpipe"];
++        let strings_that_imply_cpu = [
++            "mesa offscreen",
++            "swiftshader",
++            "llvmpipe",
++            "softpipe",
++            "swrast",
++        ];
+
+         //TODO: handle Intel Iris XE as discreet
+-        let inferred_device_type = if vendor.contains("qualcomm")
++        let inferred_device_type = if strings_that_imply_cpu
++            .iter()
++            .any(|&s| renderer.contains(s))
++        {
++            wgt::DeviceType::Cpu
++        } else if vendor.contains("qualcomm")
+             || vendor.contains("intel")
+             || strings_that_imply_integrated
+                 .iter()
+                 .any(|&s| renderer.contains(s))
+         {
+             wgt::DeviceType::IntegratedGpu
+-        } else if strings_that_imply_cpu.iter().any(|&s| renderer.contains(s)) {
+-            wgt::DeviceType::Cpu
+         } else {
+             // At this point the Device type is Unknown.
+             // It's most likely DiscreteGpu, but we do not know for sure.
+@@ -193,6 +202,38 @@ impl super::Adapter {
+         }
+     }
+
++    /// Whether `Queue::submit` should call `glFinish()` before `AdapterContextLock::drop`
++    /// unbinds the GL context. Native software GL drivers (Mesa llvmpipe/softpipe/swrast,
++    /// SwiftShader) can leave `glFenceSync` fences permanently unsignaled with idle worker
++    /// threads across `eglMakeCurrent(None)`, and explicit `GlFenceBehavior::AutoFinish`
++    /// on native contexts should drain submitted commands before advancing the fence.
++    /// WebGL/Emscripten contexts never unbind on lock drop and must not stall on `glFinish()`.
++    const fn should_finish_on_submit(
++        device_type: wgt::DeviceType,
++        fence_behavior: wgt::GlFenceBehavior,
++        is_web: bool,
++    ) -> bool {
++        !is_web
++            && (matches!(device_type, wgt::DeviceType::Cpu)
++                || matches!(fence_behavior, wgt::GlFenceBehavior::AutoFinish))
++    }
++
++    /// Effective fence behavior stored in `AdapterShared::options`.
++    /// When `should_finish_on_submit` is enabled, `Queue::submit` synchronously drains work
++    /// via `glFinish()`, so `Fence` advances `last_completed` directly without creating
++    /// `GLsync` objects or waiting in `glClientWaitSync`.
++    const fn effective_fence_behavior(
++        device_type: wgt::DeviceType,
++        requested: wgt::GlFenceBehavior,
++        is_web: bool,
++    ) -> wgt::GlFenceBehavior {
++        if Self::should_finish_on_submit(device_type, requested, is_web) {
++            wgt::GlFenceBehavior::AutoFinish
++        } else {
++            requested
++        }
++    }
++
+     pub(super) unsafe fn expose(
+         context: super::AdapterContext,
+         backend_options: wgt::GlBackendOptions,
+@@ -726,6 +767,12 @@ impl super::Adapter {
              super::PrivateCapabilities::TEXTURE_FORMAT_NORM16_STORAGE,
              supports_16bit_norm_storage,
          );
@@ -4942,7 +5240,26 @@ index 47b8115..eb04cdd 100644
 
          // GLSL ES 3.10+ / GLSL 4.30+ natively support coherent/volatile qualifiers
          // on storage buffers. These were introduced alongside storage buffer support.
-@@ -956,6 +962,8 @@ impl super::Adapter {
+@@ -935,6 +982,18 @@ impl super::Adapter {
+             workarounds.set(super::Workarounds::MESA_I915_SRGB_SHADER_CLEAR, true);
+         }
+
++        let info = Self::make_info(vendor, renderer, version);
++        let is_web = cfg!(any(webgl, Emscripten));
++        if Self::should_finish_on_submit(info.device_type, backend_options.fence_behavior, is_web) {
++            workarounds.set(super::Workarounds::FINISH_ON_SUBMIT, true);
++        }
++        let mut backend_options = backend_options;
++        backend_options.fence_behavior = Self::effective_fence_behavior(
++            info.device_type,
++            backend_options.fence_behavior,
++            is_web,
++        );
++
+         let downlevel_defaults = wgt::DownlevelLimits {};
+         let max_samples = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
+
+@@ -956,11 +1015,13 @@ impl super::Adapter {
                      shading_language_version,
                      next_shader_id: Default::default(),
                      program_cache: Default::default(),
@@ -4951,7 +5268,13 @@ index 47b8115..eb04cdd 100644
                      es: es_ver.is_some(),
                      max_msaa_samples: max_samples,
                  }),
-@@ -1373,7 +1381,14 @@ impl crate::Adapter for super::Adapter {
+             },
+-            info: Self::make_info(vendor, renderer, version),
++            info,
+             features,
+             capabilities: crate::Capabilities {
+                 limits,
+@@ -1373,7 +1434,14 @@ impl crate::Adapter for super::Adapter {
                  } else {
                      vec![wgt::PresentMode::Fifo] //TODO
                  },
@@ -4967,6 +5290,112 @@ index 47b8115..eb04cdd 100644
                  maximum_frame_latency: 2..=2, //TODO, unused currently
                  current_extent: None,
                  usage: wgt::TextureUses::COLOR_TARGET,
+@@ -1467,4 +1535,105 @@ mod tests {
+             (3, 0)
+         );
+     }
++
++    #[test]
++    fn test_make_info_detects_software_gl_renderers() {
++        use alloc::string::String;
++
++        for (vendor, renderer) in [
++            ("Mesa", "llvmpipe (LLVM 19.1.0, 256 bits)"),
++            ("Mesa/X.org", "softpipe"),
++            ("Mesa", "Gallium 0.4 on swrast"),
++            ("Mesa", "swrast"),
++            ("Mesa", "Mesa Offscreen"),
++            ("Google Inc.", "SwiftShader"),
++        ] {
++            let info = Adapter::make_info(
++                String::from(vendor),
++                String::from(renderer),
++                String::from("OpenGL ES 3.2 Mesa 24.0"),
++            );
++            assert_eq!(
++                info.device_type,
++                wgt::DeviceType::Cpu,
++                "expected DeviceType::Cpu for renderer {renderer:?}"
++            );
++        }
++
++        let intel = Adapter::make_info(
++            String::from("Intel"),
++            String::from("Mesa Intel(R) UHD Graphics 630"),
++            String::from("OpenGL ES 3.2 Mesa 24.0"),
++        );
++        assert_eq!(intel.device_type, wgt::DeviceType::IntegratedGpu);
++
++        let discrete = Adapter::make_info(
++            String::from("AMD"),
++            String::from("AMD Radeon RX 7900 XTX"),
++            String::from("OpenGL ES 3.2 Mesa 24.0"),
++        );
++        assert_eq!(discrete.device_type, wgt::DeviceType::Other);
++    }
++
++    #[test]
++    fn test_software_gl_and_autofinish_fence_policy() {
++        use wgt::{DeviceType, GlFenceBehavior};
++
++        // Native CPU software rasterizers always finish on submit and avoid glClientWaitSync.
++        assert!(Adapter::should_finish_on_submit(
++            DeviceType::Cpu,
++            GlFenceBehavior::Normal,
++            false
++        ));
++        assert_eq!(
++            Adapter::effective_fence_behavior(DeviceType::Cpu, GlFenceBehavior::Normal, false),
++            GlFenceBehavior::AutoFinish
++        );
++        assert!(Adapter::should_finish_on_submit(
++            DeviceType::Cpu,
++            GlFenceBehavior::AutoFinish,
++            false
++        ));
++        assert_eq!(
++            Adapter::effective_fence_behavior(DeviceType::Cpu, GlFenceBehavior::AutoFinish, false),
++            GlFenceBehavior::AutoFinish
++        );
++
++        // Native hardware adapters keep async fences under Normal and finish on submit under AutoFinish.
++        for hw in [
++            DeviceType::DiscreteGpu,
++            DeviceType::IntegratedGpu,
++            DeviceType::Other,
++        ] {
++            assert!(!Adapter::should_finish_on_submit(
++                hw,
++                GlFenceBehavior::Normal,
++                false
++            ));
++            assert_eq!(
++                Adapter::effective_fence_behavior(hw, GlFenceBehavior::Normal, false),
++                GlFenceBehavior::Normal
++            );
++            assert!(Adapter::should_finish_on_submit(
++                hw,
++                GlFenceBehavior::AutoFinish,
++                false
++            ));
++            assert_eq!(
++                Adapter::effective_fence_behavior(hw, GlFenceBehavior::AutoFinish, false),
++                GlFenceBehavior::AutoFinish
++            );
++        }
++
++        // WebGL/Emscripten contexts do not unbind on lock drop and never force glFinish().
++        for dt in [DeviceType::Cpu, DeviceType::Other] {
++            for behavior in [GlFenceBehavior::Normal, GlFenceBehavior::AutoFinish] {
++                assert!(!Adapter::should_finish_on_submit(dt, behavior, true));
++                assert_eq!(
++                    Adapter::effective_fence_behavior(dt, behavior, true),
++                    behavior
++                );
++            }
++        }
++    }
+ }
 diff --git a/src/gles/command.rs b/src/gles/command.rs
 index 427551c..5cb4b7c 100644
 --- a/src/gles/command.rs
@@ -5509,7 +5938,7 @@ index 1c61cf3..6e348d5 100644
          }
 
 diff --git a/src/gles/mod.rs b/src/gles/mod.rs
-index 24e26c6..54f5498 100644
+index 24e26c6..cf666e8 100644
 --- a/src/gles/mod.rs
 +++ b/src/gles/mod.rs
 @@ -113,11 +113,17 @@ use self::wgl::AdapterContext;
@@ -5542,7 +5971,20 @@ index 24e26c6..54f5498 100644
      }
  }
 
-@@ -295,6 +304,8 @@ struct AdapterShared {
+@@ -265,6 +274,12 @@ bitflags::bitflags! {
+         const MESA_I915_SRGB_SHADER_CLEAR = 1 << 0;
+         /// Buffer map must emulated because it is not supported natively
+         const EMULATE_BUFFER_MAP = 1 << 1;
++        /// Drain queued GL commands with `glFinish()` in `Queue::submit` before
++        /// releasing the GL context lock (`eglMakeCurrent(None)` / `wglMakeCurrent(0, 0)`)
++        /// so software rasterizer worker threads (Mesa llvmpipe/softpipe/swrast) cannot
++        /// strand unsignaled sync fences across context unbind, and so native
++        /// `GlFenceBehavior::AutoFinish` completes work before marking fences satisfied.
++        const FINISH_ON_SUBMIT = 1 << 2;
+     }
+ }
+
+@@ -295,6 +310,8 @@ struct AdapterShared {
      shading_language_version: naga::back::glsl::Version,
      next_shader_id: AtomicU32,
      program_cache: Mutex<ProgramCache>,
@@ -5551,7 +5993,7 @@ index 24e26c6..54f5498 100644
      es: bool,
 
      /// Result of `gl.get_parameter_i32(glow::MAX_SAMPLES)`.
-@@ -315,6 +326,8 @@ impl fmt::Debug for AdapterShared {
+@@ -315,6 +332,8 @@ impl fmt::Debug for AdapterShared {
              shading_language_version,
              next_shader_id,
              program_cache: _,
@@ -5560,7 +6002,7 @@ index 24e26c6..54f5498 100644
              es,
              max_msaa_samples,
          } = self;
-@@ -326,6 +339,7 @@ impl fmt::Debug for AdapterShared {
+@@ -326,6 +345,7 @@ impl fmt::Debug for AdapterShared {
              .field("options", options)
              .field("shading_language_version", shading_language_version)
              .field("next_shader_id", next_shader_id)
@@ -5568,7 +6010,7 @@ index 24e26c6..54f5498 100644
              .field("es", es)
              .field("max_msaa_samples", max_msaa_samples)
              .finish_non_exhaustive()
-@@ -737,13 +751,54 @@ unsafe impl Send for ImmediateDesc {}
+@@ -737,13 +757,54 @@ unsafe impl Send for ImmediateDesc {}
  /// sampler (in this layout) that the texture is used with.
  type SamplerBindMap = [Option<u8>; MAX_TEXTURE_SLOTS];
 
@@ -5625,7 +6067,7 @@ index 24e26c6..54f5498 100644
  }
 
  #[cfg(send_sync)]
-@@ -1125,6 +1180,7 @@ unsafe impl Send for CommandBuffer {}
+@@ -1125,6 +1186,7 @@ unsafe impl Send for CommandBuffer {}
  // inside the encoder and stays there until `reset_all`.
 
  pub struct CommandEncoder {
@@ -5633,6 +6075,45 @@ index 24e26c6..54f5498 100644
      cmd_buffer: CommandBuffer,
      state: command::State,
      private_caps: PrivateCapabilities,
+diff --git a/src/gles/queue.rs b/src/gles/queue.rs
+index 9984cd5..a273057 100644
+--- a/src/gles/queue.rs
++++ b/src/gles/queue.rs
+@@ -1944,13 +1944,28 @@ impl crate::Queue for super::Queue {
+             }
+         }
+
+-        signal_fence.maintain(gl);
+-        signal_fence.signal(gl, signal_value)?;
++        if self
++            .shared
++            .workarounds
++            .contains(super::Workarounds::FINISH_ON_SUBMIT)
++        {
++            // SAFETY: `gl` holds `AdapterContextLock`, so this GL context is current on
++            // this thread. Finishing before signaling the fence and before `gl` drops
++            // (`eglMakeCurrent(None)`) drains software rasterizer worker threads
++            // (Mesa llvmpipe/softpipe/swrast) so fences cannot strand unsignaled across
++            // context unbind.
++            unsafe { gl.finish() };
++            signal_fence.maintain(gl);
++            signal_fence.signal(gl, signal_value)?;
++        } else {
++            signal_fence.maintain(gl);
++            signal_fence.signal(gl, signal_value)?;
+
+-        // This is extremely important. If we don't flush, the above fences may never
+-        // be signaled, particularly in headless contexts. Headed contexts will
+-        // often flush every so often, but headless contexts may not.
+-        unsafe { gl.flush() };
++            // This is extremely important. If we don't flush, the above fences may never
++            // be signaled, particularly in headless contexts. Headed contexts will
++            // often flush every so often, but headless contexts may not.
++            unsafe { gl.flush() };
++        }
+
+         Ok(())
+     }
 diff --git a/src/gles/web.rs b/src/gles/web.rs
 index 326b4f3..218eeb2 100644
 --- a/src/gles/web.rs
@@ -6432,7 +6913,7 @@ index e227590..f764e30 100644
 +    }
 +}
 diff --git a/src/vulkan/adapter.rs b/src/vulkan/adapter.rs
-index 196daf4..da16cee 100644
+index 196daf4..5fcab0d 100644
 --- a/src/vulkan/adapter.rs
 +++ b/src/vulkan/adapter.rs
 @@ -174,6 +174,9 @@ impl PhysicalDeviceFeatures {
@@ -6556,7 +7037,7 @@ index 196daf4..da16cee 100644
              features,
              workarounds: self.workarounds,
              render_passes: Mutex::new(Default::default()),
-@@ -2931,6 +2991,13 @@ impl super::Adapter {
+@@ -2931,6 +2991,20 @@ impl super::Adapter {
                  self.private_caps.maximum_samplers,
              )),
              memory_allocations_counter: Default::default(),
@@ -6567,10 +7048,17 @@ index 196daf4..da16cee 100644
 +                    .limits
 +                    .max_memory_allocation_count,
 +            ),
++            dedicated_device_images: core::sync::atomic::AtomicU32::new(0),
++            dedicated_device_image_cap: super::device::dedicated_device_image_cap(
++                self.phd_capabilities
++                    .properties
++                    .limits
++                    .max_memory_allocation_count,
++            ),
 
              texture_identity_factory: super::ResourceIdentityFactory::new(),
              texture_view_identity_factory: super::ResourceIdentityFactory::new(),
-@@ -3549,3 +3616,134 @@ fn query_cooperative_matrix_properties(
+@@ -3549,3 +3623,134 @@ fn query_cooperative_matrix_properties(
      );
      result
  }
@@ -7696,7 +8184,7 @@ index 3ea853e..c962022 100644
 +    }
 +}
 diff --git a/src/vulkan/device.rs b/src/vulkan/device.rs
-index 948f77a..d42f0a6 100644
+index 948f77a..2f4d945 100644
 --- a/src/vulkan/device.rs
 +++ b/src/vulkan/device.rs
 @@ -1,5 +1,14 @@
@@ -7811,7 +8299,11 @@ index 948f77a..d42f0a6 100644
      ) -> super::Texture {
          let identity = self.shared.texture_identity_factory.next();
          let drop_guard = crate::DropGuard::from_option(drop_callback);
-@@ -314,6 +405,7 @@ impl super::Device {
+@@ -311,9 +402,11 @@ impl super::Device {
+             raw: vk_image,
+             drop_guard,
+             memory,
++            dedicated_slot: false,
              format: desc.format,
              copy_size: desc.copy_extent(),
              identity,
@@ -7819,7 +8311,7 @@ index 948f77a..d42f0a6 100644
          }
      }
 
-@@ -709,79 +801,88 @@ impl super::Device {
+@@ -709,79 +802,88 @@ impl super::Device {
                  ref naga_shader,
                  runtime_checks,
              } => {
@@ -7977,7 +8469,7 @@ index 948f77a..d42f0a6 100644
                  self.create_shader_module_impl(&spv, &None)?
              }
          };
-@@ -831,6 +932,29 @@ impl super::Device {
+@@ -831,6 +933,29 @@ impl super::Device {
          self.shared.physical_device
      }
 
@@ -8007,7 +8499,7 @@ index 948f77a..d42f0a6 100644
      pub fn raw_queue(&self) -> vk::Queue {
          self.shared.raw_queue
      }
-@@ -1029,32 +1153,85 @@ impl crate::Device for super::Device {
+@@ -1029,32 +1154,85 @@ impl crate::Device for super::Device {
                  .max(self.shared.private_caps.scratch_buffer_alignment as u64);
          }
 
@@ -8040,7 +8532,7 @@ index 948f77a..d42f0a6 100644
 +            gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(_)
 +        );
 +        let mut reserved_dedicated_slot = wants_dedicated
-+            && try_reserve_dedicated_host_slot(
++            && try_reserve_dedicated_slot(
 +                &self.shared.dedicated_host_buffers,
 +                self.shared.dedicated_host_buffer_cap,
 +            );
@@ -8060,7 +8552,7 @@ index 948f77a..d42f0a6 100644
 +                }) {
 +                    Ok(allocation) => allocation,
 +                    Err(_) => {
-+                        release_dedicated_host_slot(&self.shared.dedicated_host_buffers);
++                        release_dedicated_slot(&self.shared.dedicated_host_buffers);
 +                        reserved_dedicated_slot = false;
 +                        allocator
 +                            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
@@ -8106,14 +8598,14 @@ index 948f77a..d42f0a6 100644
 +                log::warn!("Failed to free buffer allocation after bind failure: {free_err}");
 +            }
 +            if reserved_dedicated_slot {
-+                release_dedicated_host_slot(&self.shared.dedicated_host_buffers);
++                release_dedicated_slot(&self.shared.dedicated_host_buffers);
 +            }
 +            return Err(super::map_host_device_oom_and_ioca_err(err));
 +        }
 
          if let Some(label) = desc.label {
              unsafe { self.shared.set_object_name(raw, label) };
-@@ -1066,7 +1243,10 @@ impl crate::Device for super::Device {
+@@ -1066,7 +1244,10 @@ impl crate::Device for super::Device {
          Ok(super::Buffer {
              raw,
              ownership: super::BufferOwnership::Managed(Mutex::new(
@@ -8125,7 +8617,7 @@ index 948f77a..d42f0a6 100644
              )),
          })
      }
-@@ -1077,11 +1257,17 @@ impl crate::Device for super::Device {
+@@ -1077,11 +1258,17 @@ impl crate::Device for super::Device {
                  let allocation = allocation.into_inner();
                  self.counters.buffer_memory.sub(allocation.size() as isize);
                  match allocation {
@@ -8139,12 +8631,12 @@ index 948f77a..d42f0a6 100644
                              log::warn!("Failed to free buffer allocation: {err}");
                          }
 +                        if dedicated_host {
-+                            release_dedicated_host_slot(&self.shared.dedicated_host_buffers);
++                            release_dedicated_slot(&self.shared.dedicated_host_buffers);
 +                        }
                      }
                      super::BufferMemoryBacking::VulkanMemory { memory, .. } => unsafe {
                          self.shared.raw.free_memory(memory, None);
-@@ -1113,7 +1299,10 @@ impl crate::Device for super::Device {
+@@ -1113,7 +1300,10 @@ impl crate::Device for super::Device {
              crate::hal_usage_error("tried to map external buffer")
          };
          let mut allocation = allocation.lock();
@@ -8156,7 +8648,140 @@ index 948f77a..d42f0a6 100644
              crate::hal_usage_error("tried to map externally created buffer")
          };
          let is_coherent = allocation
-@@ -1267,6 +1456,7 @@ impl crate::Device for super::Device {
+@@ -1189,44 +1379,97 @@ impl crate::Device for super::Device {
+
+         let name = desc.label.unwrap_or("Unlabeled texture");
+
+-        let allocation = self
+-            .mem_allocator
+-            .lock()
+-            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+-                name,
+-                requirements: vk::MemoryRequirements {
+-                    memory_type_bits: image.requirements.memory_type_bits
+-                        & self.valid_ash_memory_types,
+-                    ..image.requirements
+-                },
+-                location: gpu_allocator::MemoryLocation::GpuOnly,
+-                linear: false,
+-                allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+-            })
+-            .inspect_err(|_| {
+-                unsafe { self.shared.raw.destroy_image(image.raw, None) };
+-            })?;
++        let alloc_requirements = vk::MemoryRequirements {
++            memory_type_bits: image.requirements.memory_type_bits & self.valid_ash_memory_types,
++            ..image.requirements
++        };
++        let wants_dedicated = matches!(
++            device_image_allocation_scheme(
++                image.raw,
++                image.requirements.size,
++                self.shared.private_caps.dedicated_allocation,
++            ),
++            gpu_allocator::vulkan::AllocationScheme::DedicatedImage(_)
++        );
++        let mut reserved_dedicated_slot = wants_dedicated
++            && try_reserve_dedicated_slot(
++                &self.shared.dedicated_device_images,
++                self.shared.dedicated_device_image_cap,
++            );
+
+-        self.counters.texture_memory.add(allocation.size() as isize);
++        let allocation = {
++            let mut allocator = self.mem_allocator.lock();
++            if reserved_dedicated_slot {
++                match allocator.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
++                    name,
++                    requirements: alloc_requirements,
++                    location: gpu_allocator::MemoryLocation::GpuOnly,
++                    linear: false,
++                    allocation_scheme: gpu_allocator::vulkan::AllocationScheme::DedicatedImage(
++                        image.raw,
++                    ),
++                }) {
++                    Ok(allocation) => allocation,
++                    Err(_) => {
++                        release_dedicated_slot(&self.shared.dedicated_device_images);
++                        reserved_dedicated_slot = false;
++                        allocator
++                            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
++                                name,
++                                requirements: alloc_requirements,
++                                location: gpu_allocator::MemoryLocation::GpuOnly,
++                                linear: false,
++                                allocation_scheme:
++                                    gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
++                            })
++                            .inspect_err(|_| {
++                                unsafe { self.shared.raw.destroy_image(image.raw, None) };
++                            })?
++                    }
++                }
++            } else {
++                allocator
++                    .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
++                        name,
++                        requirements: alloc_requirements,
++                        location: gpu_allocator::MemoryLocation::GpuOnly,
++                        linear: false,
++                        allocation_scheme:
++                            gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
++                    })
++                    .inspect_err(|_| {
++                        unsafe { self.shared.raw.destroy_image(image.raw, None) };
++                    })?
++            }
++        };
+
+-        unsafe {
++        if let Err(err) = unsafe {
+             self.shared
+                 .raw
+                 .bind_image_memory(image.raw, allocation.memory(), allocation.offset())
+-        }
+-        .map_err(super::map_host_device_oom_err)
+-        .inspect_err(|_| {
++        } {
+             unsafe { self.shared.raw.destroy_image(image.raw, None) };
+-        })?;
++            if let Err(free_err) = self.mem_allocator.lock().free(allocation) {
++                log::warn!("Failed to free texture allocation after bind failure: {free_err}");
++            }
++            if reserved_dedicated_slot {
++                release_dedicated_slot(&self.shared.dedicated_device_images);
++            }
++            return Err(super::map_host_device_oom_err(err));
++        }
+
+-        Ok(unsafe {
++        self.counters.texture_memory.add(allocation.size() as isize);
++
++        let mut texture = unsafe {
+             self.texture_from_raw(
+                 image.raw,
+                 desc,
+                 None,
+                 super::TextureMemory::Allocation(allocation),
+             )
+-        })
++        };
++        texture.dedicated_slot = reserved_dedicated_slot;
++        Ok(texture)
+     }
+
+     unsafe fn destroy_texture(&self, texture: super::Texture) {
+@@ -1247,6 +1490,9 @@ impl crate::Device for super::Device {
+             },
+             super::TextureMemory::External => {}
+         }
++        if texture.dedicated_slot {
++            release_dedicated_slot(&self.shared.dedicated_device_images);
++        }
+
+         self.counters.textures.sub(1);
+     }
+@@ -1267,6 +1513,7 @@ impl crate::Device for super::Device {
              .image(texture.raw)
              .view_type(conv::map_view_dimension(desc.dimension))
              .format(raw_format)
@@ -8164,7 +8789,7 @@ index 948f77a..d42f0a6 100644
              .subresource_range(subresource_range);
          let layers =
              NonZeroU32::new(subresource_range.layer_count).expect("Unexpected zero layer count");
-@@ -1394,6 +1584,8 @@ impl crate::Device for super::Device {
+@@ -1394,6 +1641,8 @@ impl crate::Device for super::Device {
              temp: super::Temp::default(),
              free: Vec::new(),
              discarded: Vec::new(),
@@ -8173,7 +8798,7 @@ index 948f77a..d42f0a6 100644
              rpass_debug_marker_active: false,
              end_of_pass_timer_query: None,
              framebuffers: Default::default(),
-@@ -1865,6 +2057,8 @@ impl crate::Device for super::Device {
+@@ -1865,6 +2114,8 @@ impl crate::Device for super::Device {
                      .contains(super::Workarounds::SEPARATE_ENTRY_POINTS)
                      || !naga_shader.module.overrides.is_empty() =>
              {
@@ -8182,7 +8807,7 @@ index 948f77a..d42f0a6 100644
                  super::ShaderModule::Intermediate {
                      naga_shader,
                      runtime_checks: desc.runtime_checks,
-@@ -3110,7 +3304,293 @@ impl super::DeviceShared {
+@@ -3110,7 +3361,419 @@ impl super::DeviceShared {
      }
  }
 
@@ -8208,8 +8833,31 @@ index 948f77a..d42f0a6 100644
 +    (max_memory_allocation_count / 8).min(MAX_DEDICATED_HOST_BUFFERS)
 +}
 +
-+/// Rune: atomically reserves one dedicated host-buffer slot if below `cap`.
-+fn try_reserve_dedicated_host_slot(
++/// Rune: minimum memory-requirement size (256 KiB) at which device-local Vulkan
++/// textures (`GpuOnly`) use `AllocationScheme::DedicatedImage` instead of
++/// `gpu-allocator` suballocation.
++///
++/// `gpu-allocator` 0.28.0 scans `memory_blocks` in reverse (`.rev()`), so a small
++/// long-lived texture re-created by an open surface while another window's block
++/// is newest can land inside that transient 4–8 MiB block and pin it after the
++/// window closes. Dedicating `>= 256 KiB` textures immediately returns a closed
++/// window's textures to the driver on drop while keeping `< 256 KiB` textures
++/// suballocated well below Vulkan's `maxMemoryAllocationCount`.
++const DEDICATED_DEVICE_IMAGE_THRESHOLD: u64 = 256 * 1024;
++
++/// Rune: upper bound on simultaneous dedicated device-local textures
++/// (`4096 / 4 = 1024` on minimum-spec Vulkan devices), keeping combined dedicated
++/// host-buffer (`512`) and device-image (`1024`) allocations (`1536`) well below
++/// `maxMemoryAllocationCount` (`4096`).
++pub(super) const MAX_DEDICATED_DEVICE_IMAGES: u32 = 1024;
++
++/// Rune: computes the per-device cap on concurrent dedicated device-local textures.
++pub(super) fn dedicated_device_image_cap(max_memory_allocation_count: u32) -> u32 {
++    (max_memory_allocation_count / 4).min(MAX_DEDICATED_DEVICE_IMAGES)
++}
++
++/// Rune: atomically reserves one dedicated allocation slot if below `cap`.
++fn try_reserve_dedicated_slot(
 +    counter: &core::sync::atomic::AtomicU32,
 +    cap: u32,
 +) -> bool {
@@ -8231,13 +8879,13 @@ index 948f77a..d42f0a6 100644
 +    }
 +}
 +
-+/// Rune: releases one previously reserved dedicated host-buffer slot without underflow.
-+fn release_dedicated_host_slot(counter: &core::sync::atomic::AtomicU32) {
++/// Rune: releases one previously reserved dedicated allocation slot without underflow.
++fn release_dedicated_slot(counter: &core::sync::atomic::AtomicU32) {
 +    use core::sync::atomic::Ordering;
 +    let mut current = counter.load(Ordering::Relaxed);
 +    loop {
 +        let Some(next) = current.checked_sub(1) else {
-+            debug_assert!(false, "dedicated_host_buffers counter underflow");
++            debug_assert!(false, "dedicated allocation slot counter underflow");
 +            return;
 +        };
 +        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
@@ -8266,6 +8914,24 @@ index 948f77a..d42f0a6 100644
 +            gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw)
 +        }
 +        _ => gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
++    }
++}
++
++/// Rune: chooses the `gpu-allocator` allocation scheme for a Vulkan device-local image.
++///
++/// `gpu-allocator` 0.28.0 unconditionally chains `vk::MemoryDedicatedAllocateInfo`
++/// onto `VkMemoryAllocateInfo::pNext` for `DedicatedImage`, which is only valid
++/// when `supports_dedicated` is true (Vulkan 1.1+ on both instance and device, or
++/// `VK_KHR_dedicated_allocation` enabled).
++fn device_image_allocation_scheme(
++    raw: vk::Image,
++    size: u64,
++    supports_dedicated: bool,
++) -> gpu_allocator::vulkan::AllocationScheme {
++    if supports_dedicated && size >= DEDICATED_DEVICE_IMAGE_THRESHOLD {
++        gpu_allocator::vulkan::AllocationScheme::DedicatedImage(raw)
++    } else {
++        gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
 +    }
 +}
 +
@@ -8360,8 +9026,8 @@ index 948f77a..d42f0a6 100644
 +    #[test]
 +    fn dedicated_host_buffer_slot_cap_reserves_up_to_cap_and_releases() {
 +        use super::{
-+            dedicated_host_buffer_cap, release_dedicated_host_slot,
-+            try_reserve_dedicated_host_slot, MAX_DEDICATED_HOST_BUFFERS,
++            dedicated_host_buffer_cap, release_dedicated_slot, try_reserve_dedicated_slot,
++            MAX_DEDICATED_HOST_BUFFERS,
 +        };
 +        use core::sync::atomic::{AtomicU32, Ordering};
 +
@@ -8374,25 +9040,110 @@ index 948f77a..d42f0a6 100644
 +        );
 +
 +        let zero = AtomicU32::new(0);
-+        assert!(!try_reserve_dedicated_host_slot(&zero, 0));
++        assert!(!try_reserve_dedicated_slot(&zero, 0));
 +        assert_eq!(zero.load(Ordering::Relaxed), 0);
 +
 +        let counter = AtomicU32::new(0);
 +        let cap = 3;
 +        for expected in 1..=cap {
-+            assert!(try_reserve_dedicated_host_slot(&counter, cap));
++            assert!(try_reserve_dedicated_slot(&counter, cap));
 +            assert_eq!(counter.load(Ordering::Relaxed), expected);
 +        }
-+        assert!(!try_reserve_dedicated_host_slot(&counter, cap));
++        assert!(!try_reserve_dedicated_slot(&counter, cap));
 +        assert_eq!(counter.load(Ordering::Relaxed), cap);
 +
-+        release_dedicated_host_slot(&counter);
++        release_dedicated_slot(&counter);
 +        assert_eq!(counter.load(Ordering::Relaxed), cap - 1);
-+        assert!(try_reserve_dedicated_host_slot(&counter, cap));
-+        assert!(!try_reserve_dedicated_host_slot(&counter, cap));
++        assert!(try_reserve_dedicated_slot(&counter, cap));
++        assert!(!try_reserve_dedicated_slot(&counter, cap));
 +
 +        for _ in 0..cap {
-+            release_dedicated_host_slot(&counter);
++            release_dedicated_slot(&counter);
++        }
++        assert_eq!(counter.load(Ordering::Relaxed), 0);
++    }
++
++    #[test]
++    fn device_images_dedicate_at_and_above_threshold_when_supported() {
++        use super::{device_image_allocation_scheme, DEDICATED_DEVICE_IMAGE_THRESHOLD};
++
++        let img = vk::Image::from_raw(0x1234);
++        assert_eq!(
++            device_image_allocation_scheme(img, 0, true),
++            AllocationScheme::GpuAllocatorManaged
++        );
++        assert_eq!(
++            device_image_allocation_scheme(img, 4, true),
++            AllocationScheme::GpuAllocatorManaged
++        );
++        assert_eq!(
++            device_image_allocation_scheme(img, DEDICATED_DEVICE_IMAGE_THRESHOLD - 1, true),
++            AllocationScheme::GpuAllocatorManaged
++        );
++        assert_eq!(
++            device_image_allocation_scheme(img, DEDICATED_DEVICE_IMAGE_THRESHOLD, true),
++            AllocationScheme::DedicatedImage(img)
++        );
++        assert_eq!(
++            device_image_allocation_scheme(img, 8 * 1024 * 1024, true),
++            AllocationScheme::DedicatedImage(img)
++        );
++    }
++
++    #[test]
++    fn device_images_stay_managed_without_dedicated_support() {
++        use super::{device_image_allocation_scheme, DEDICATED_DEVICE_IMAGE_THRESHOLD};
++
++        let img = vk::Image::from_raw(0x5678);
++        assert_eq!(
++            device_image_allocation_scheme(img, DEDICATED_DEVICE_IMAGE_THRESHOLD, false),
++            AllocationScheme::GpuAllocatorManaged
++        );
++        assert_eq!(
++            device_image_allocation_scheme(img, 16 * 1024 * 1024, false),
++            AllocationScheme::GpuAllocatorManaged
++        );
++    }
++
++    #[test]
++    fn dedicated_device_image_slot_cap_exhaustion_fallback_and_release() {
++        use super::{
++            dedicated_device_image_cap, dedicated_host_buffer_cap, release_dedicated_slot,
++            try_reserve_dedicated_slot, MAX_DEDICATED_DEVICE_IMAGES,
++        };
++        use core::sync::atomic::{AtomicU32, Ordering};
++
++        assert_eq!(dedicated_device_image_cap(0), 0);
++        assert_eq!(dedicated_device_image_cap(64), 16);
++        assert_eq!(dedicated_device_image_cap(4096), MAX_DEDICATED_DEVICE_IMAGES);
++        assert_eq!(
++            dedicated_device_image_cap(u32::MAX),
++            MAX_DEDICATED_DEVICE_IMAGES
++        );
++        assert!(dedicated_host_buffer_cap(4096) + dedicated_device_image_cap(4096) < 4096);
++
++        let zero = AtomicU32::new(0);
++        assert!(!try_reserve_dedicated_slot(&zero, 0));
++        assert_eq!(zero.load(Ordering::Relaxed), 0);
++
++        let counter = AtomicU32::new(0);
++        let cap = 4;
++        for expected in 1..=cap {
++            assert!(try_reserve_dedicated_slot(&counter, cap));
++            assert_eq!(counter.load(Ordering::Relaxed), expected);
++        }
++        // Exhausted cap refuses further dedicated slots (caller falls back to GpuAllocatorManaged).
++        assert!(!try_reserve_dedicated_slot(&counter, cap));
++        assert_eq!(counter.load(Ordering::Relaxed), cap);
++
++        // Releasing a slot restores capacity for the next dedicated device image.
++        release_dedicated_slot(&counter);
++        assert_eq!(counter.load(Ordering::Relaxed), cap - 1);
++        assert!(try_reserve_dedicated_slot(&counter, cap));
++        assert!(!try_reserve_dedicated_slot(&counter, cap));
++
++        for _ in 0..cap {
++            release_dedicated_slot(&counter);
 +        }
 +        assert_eq!(counter.load(Ordering::Relaxed), 0);
 +    }
@@ -8840,7 +9591,7 @@ index 1775875..0ca614f 100644
 +    }
 +}
 diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
-index 51e7414..8767508 100644
+index 51e7414..11b193f 100644
 --- a/src/vulkan/mod.rs
 +++ b/src/vulkan/mod.rs
 @@ -167,6 +167,13 @@ pub struct InstanceShared {
@@ -8918,7 +9669,7 @@ index 51e7414..8767508 100644
  }
 
  bitflags::bitflags!(
-@@ -520,6 +560,10 @@ struct DeviceShared {
+@@ -520,6 +560,14 @@ struct DeviceShared {
      render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
      sampler_cache: Mutex<sampler::SamplerCache>,
      memory_allocations_counter: InternalCounter,
@@ -8926,10 +9677,14 @@ index 51e7414..8767508 100644
 +    /// `dedicated_host_buffer_cap` to stay well below `maxMemoryAllocationCount`.
 +    dedicated_host_buffers: core::sync::atomic::AtomicU32,
 +    dedicated_host_buffer_cap: u32,
++    /// Rune: live device-local textures holding a dedicated allocation slot, capped at
++    /// `dedicated_device_image_cap` to stay well below `maxMemoryAllocationCount`.
++    dedicated_device_images: core::sync::atomic::AtomicU32,
++    dedicated_device_image_cap: u32,
 
      /// Because we have cached framebuffers which are not deleted from until
      /// the device is destroyed, if the implementation of vulkan re-uses handles
-@@ -685,7 +729,11 @@ impl Drop for Queue {
+@@ -685,7 +733,11 @@ impl Drop for Queue {
  }
  #[derive(Debug)]
  enum BufferMemoryBacking {
@@ -8942,7 +9697,7 @@ index 51e7414..8767508 100644
      VulkanMemory {
          memory: vk::DeviceMemory,
          offset: u64,
-@@ -695,19 +743,19 @@ enum BufferMemoryBacking {
+@@ -695,19 +747,19 @@ enum BufferMemoryBacking {
  impl BufferMemoryBacking {
      fn memory(&self) -> vk::DeviceMemory {
          match self {
@@ -8965,7 +9720,12 @@ index 51e7414..8767508 100644
              Self::VulkanMemory { size, .. } => *size,
          }
      }
-@@ -820,6 +868,9 @@ pub struct Texture {
+@@ -817,9 +869,14 @@ pub enum TextureMemory {
+ pub struct Texture {
+     raw: vk::Image,
+     memory: TextureMemory,
++    /// Rune: true when this texture reserved a slot in `DeviceShared::dedicated_device_images`.
++    pub(crate) dedicated_slot: bool,
      format: wgt::TextureFormat,
      copy_size: crate::CopyExtent,
      identity: ResourceIdentity<vk::Image>,
@@ -8975,7 +9735,7 @@ index 51e7414..8767508 100644
 
      // The `drop_guard` field must be the last field of this struct so it is dropped last.
      // Do not add new fields after it.
-@@ -1072,6 +1123,13 @@ pub struct CommandEncoder {
+@@ -1072,6 +1129,13 @@ pub struct CommandEncoder {
      /// These could be in any Vulkan state except "pending".
      discarded: Vec<vk::CommandBuffer>,
 
@@ -8989,7 +9749,7 @@ index 51e7414..8767508 100644
      /// If this is true, the active renderpass enabled a debug span,
      /// and needs to be disabled on renderpass close.
      rpass_debug_marker_active: bool,
-@@ -1147,7 +1205,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
+@@ -1147,7 +1211,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
  pub enum ShaderModule {
      Raw(vk::ShaderModule),
      Intermediate {
@@ -8999,7 +9759,7 @@ index 51e7414..8767508 100644
      },
  }
 diff --git a/src/vulkan/swapchain/native.rs b/src/vulkan/swapchain/native.rs
-index 218b9ef..8e5d4b5 100644
+index 218b9ef..4b29a6f 100644
 --- a/src/vulkan/swapchain/native.rs
 +++ b/src/vulkan/swapchain/native.rs
 @@ -285,9 +285,21 @@ impl Surface for NativeSurface {
@@ -9085,7 +9845,15 @@ index 218b9ef..8e5d4b5 100644
          let mut timeout_ns = match timeout {
              Some(duration) => duration.as_nanos() as u64,
              None => u64::MAX,
-@@ -540,6 +548,7 @@ impl Swapchain for NativeSwapchain {
+@@ -533,6 +541,7 @@ impl Swapchain for NativeSwapchain {
+                 raw: self.images[index as usize],
+                 drop_guard: None,
+                 memory: crate::vulkan::TextureMemory::External,
++                dedicated_slot: false,
+                 format: self.config.format,
+                 copy_size: crate::CopyExtent {
+                     width: self.config.extent.width,
+@@ -540,6 +549,7 @@ impl Swapchain for NativeSwapchain {
                      depth: 1,
                  },
                  identity,
@@ -9093,7 +9861,7 @@ index 218b9ef..8e5d4b5 100644
              },
              metadata: Box::new(NativeSurfaceTextureMetadata {
                  acquire_semaphores: acquire_semaphore_arc,
-@@ -556,7 +565,7 @@ impl Swapchain for NativeSwapchain {
+@@ -556,7 +566,7 @@ impl Swapchain for NativeSwapchain {
          &mut self,
          _texture: crate::vulkan::SurfaceTexture,
      ) -> Result<(), crate::SurfaceError> {
@@ -9102,7 +9870,7 @@ index 218b9ef..8e5d4b5 100644
          Ok(())
      }
 
-@@ -588,14 +597,14 @@ impl Swapchain for NativeSwapchain {
+@@ -588,14 +598,14 @@ impl Swapchain for NativeSwapchain {
 
          let swapchains = [self.raw];
          let image_indices = [texture.index];
@@ -9119,7 +9887,7 @@ index 218b9ef..8e5d4b5 100644
              debug_assert!(
                  self.device
                      .features
-@@ -605,23 +614,33 @@ impl Swapchain for NativeSwapchain {
+@@ -605,23 +615,33 @@ impl Swapchain for NativeSwapchain {
              present_times = [present_time];
              display_timing = vk::PresentTimesInfoGOOGLE::default().times(&present_times);
              // SAFETY: We know that VK_GOOGLE_display_timing is present because of the safety contract on `next_present_time`.
@@ -9167,7 +9935,7 @@ index 218b9ef..8e5d4b5 100644
          if suboptimal {
              // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
              // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation
-@@ -647,6 +666,14 @@ impl NativeSwapchain {
+@@ -647,6 +667,14 @@ impl NativeSwapchain {
          self.raw
      }
 
@@ -9182,7 +9950,7 @@ index 218b9ef..8e5d4b5 100644
      pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {
          let features = wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING;
          if self.device.features.contains(features) {
-@@ -681,8 +708,8 @@ impl NativeSwapchain {
+@@ -681,8 +709,8 @@ impl NativeSwapchain {
  }
 
  /// Semaphore used to acquire a swapchain image.
@@ -9192,7 +9960,7 @@ index 218b9ef..8e5d4b5 100644
      /// A semaphore that is signaled when this image is safe for us to modify.
      ///
      /// When [`vkAcquireNextImageKHR`] returns the index of the next swapchain
-@@ -730,8 +757,9 @@ struct SwapchainAcquireSemaphore {
+@@ -730,8 +758,9 @@ struct SwapchainAcquireSemaphore {
  }
 
  impl SwapchainAcquireSemaphore {
@@ -9203,7 +9971,7 @@ index 218b9ef..8e5d4b5 100644
              acquire: device
                  .new_binary_semaphore(&format!("SwapchainImageSemaphore: Index {index} acquire"))?,
              should_wait_for_acquire: true,
-@@ -766,15 +794,28 @@ impl SwapchainAcquireSemaphore {
+@@ -766,15 +795,28 @@ impl SwapchainAcquireSemaphore {
          self.should_wait_for_acquire = true;
      }
 
@@ -9235,7 +10003,7 @@ index 218b9ef..8e5d4b5 100644
      /// A pool of semaphores for ordering presentation after drawing.
      ///
      /// The first [`present_index`] semaphores in this vector are:
-@@ -821,8 +862,9 @@ struct SwapchainPresentSemaphores {
+@@ -821,8 +863,9 @@ struct SwapchainPresentSemaphores {
  }
 
  impl SwapchainPresentSemaphores {
@@ -9246,7 +10014,7 @@ index 218b9ef..8e5d4b5 100644
              present: Vec::new(),
              present_index: 0,
              frame_index,
-@@ -876,10 +918,23 @@ impl SwapchainPresentSemaphores {
+@@ -876,10 +919,23 @@ impl SwapchainPresentSemaphores {
          self.present[0..self.present_index].to_vec()
      }
 
@@ -9272,7 +10040,7 @@ index 218b9ef..8e5d4b5 100644
              }
          }
      }
-@@ -935,3 +990,176 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
+@@ -935,3 +991,176 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
              .map(SemaphoreType::Binary)
      }
  }

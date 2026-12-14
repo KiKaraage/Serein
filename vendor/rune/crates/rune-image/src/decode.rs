@@ -9,12 +9,22 @@ use crate::animated;
 use crate::avif;
 use crate::heif;
 use crate::jxl;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-use crate::icc;
+mod raster;
+#[cfg(any(
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
+pub(crate) use raster::decode_still_raster_image_crate;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use raster::disabled_codec_error;
+#[cfg(feature = "png")]
+pub use raster::{png_rgba_bytes, png_rgba8};
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::image::{Image, Input};
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-use crate::mips;
 use crate::mips::{downsample_rgba_to_with_max_source, mip_chain_with_options};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::pixels;
@@ -61,14 +71,31 @@ pub(crate) const INLINE_RGBA_PIXELS: u64 = 64 * 64;
 /// pages for the process's life). Task threads reserve the stack `MAX_SVG_DEPTH` needs
 /// (`rune_core::task`'s `STACK`).
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-static DECODING: Mutex<(std::collections::VecDeque<Job>, usize)> = Mutex::new((std::collections::VecDeque::new(), 0));
+enum DecodeWork {
+    Job(Job),
+    PublishTail(Weak<State>),
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static DECODING: Mutex<(std::collections::VecDeque<DecodeWork>, usize)> =
+    Mutex::new((std::collections::VecDeque::new(), 0));
 
 /// Queues `job`, and starts a decoder for it while fewer than one per core (at most
 /// [`DECODERS`]) run. False when no decoder runs and none could start.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn decode_later(job: Job) -> bool {
+    enqueue_work(DecodeWork::Job(job))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn publish_tail_later(state: Weak<State>) -> bool {
+    enqueue_work(DecodeWork::PublishTail(state))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn enqueue_work(work: DecodeWork) -> bool {
     let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-    d.0.push_back(job);
+    d.0.push_back(work);
     let most = DECODERS.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
     if d.1 >= most {
         return true;
@@ -142,14 +169,23 @@ fn decode_jobs() {
     }
     let mut guard = DecodeGuard { active: true };
     loop {
-        let job = {
+        let work = {
             let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(job) = d.0.pop_front() else {
+            let Some(work) = d.0.pop_front() else {
                 d.1 -= 1;
                 guard.active = false;
                 return;
             };
-            job
+            work
+        };
+        let job = match work {
+            DecodeWork::PublishTail(weak) => {
+                if let Some(state) = weak.upgrade() {
+                    crate::gpu_upload::run_publish_tail_job(state);
+                }
+                continue;
+            }
+            DecodeWork::Job(job) => job,
         };
         match job.target {
             JobTarget::Image(state) => {
@@ -162,25 +198,64 @@ fn decode_jobs() {
                 let on_ktx2 = |header: crate::ktx2::Ktx2FileHeader, start_level: usize| {
                     if let Some(reg) = &ktx2_reg
                         && let Some(cache) = reg.cache.upgrade()
+                        && let Some(my_state) = state_ref.upgrade()
                     {
                         let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        entries.register_ktx2_level(
+                        if let Some(canonical) = entries.claim_or_follow_ktx2_level(
                             &reg.path,
                             reg.limits,
                             header,
                             start_level,
-                            state_ref.clone(),
-                        );
+                            &my_state,
+                        ) {
+                            return crate::ktx2::Ktx2PreBodyDecision::Follow(canonical);
+                        }
                     }
+                    crate::ktx2::Ktx2PreBodyDecision::DecodeBody
                 };
-                let Some(decoded) = job.input.decode_caught_with_ktx2_hook(&alive, &on_ktx2) else {
+                let Some(outcome) = job.input.decode_caught_with_ktx2_hook(&alive, &on_ktx2) else {
                     continue;
                 };
                 let Some(state) = state.upgrade() else {
                     continue;
                 };
-                Image::new(state).finish_from_worker(decoded);
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
+                match outcome {
+                    crate::image::DecodeOutcome::Decoded(decoded) => {
+                        if Image::new(state).finish_from_worker(decoded) {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
+                        }
+                    }
+                    crate::image::DecodeOutcome::Followed(canonical) => {
+                        enum AttachState { Decoding, AwaitingTail, Done }
+                        let attach = {
+                            let mut followers = canonical.followers.lock().unwrap_or_else(|e| e.into_inner());
+                            match &mut *followers {
+                                crate::Followers::Decoding(list) => {
+                                    state.set_following(Some(Arc::clone(&canonical)));
+                                    list.push((Arc::downgrade(&state), job.waker.clone()));
+                                    AttachState::Decoding
+                                }
+                                crate::Followers::AwaitingTail(list) => {
+                                    state.set_following(Some(Arc::clone(&canonical)));
+                                    list.push((Arc::downgrade(&state), job.waker.clone()));
+                                    AttachState::AwaitingTail
+                                }
+                                crate::Followers::Done => AttachState::Done,
+                            }
+                        };
+                        match attach {
+                            AttachState::Decoding => {}
+                            AttachState::AwaitingTail => {
+                                Image::new(state).populate_decoded_from_canonical(&canonical);
+                            }
+                            AttachState::Done => {
+                                if Image::new(state).finish_from_canonical(&canonical) {
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
+                                }
+                            }
+                        }
+                    }
+                }
             }
             JobTarget::Pixels { target, ticket } => {
                 let alive = || target.is_current(ticket);
@@ -315,6 +390,8 @@ pub(crate) fn read_regular_file_checked(path: &std::path::Path) -> Result<Vec<u8
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn read_regular_file_checked_max(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, DecodeFailure> {
     use std::io::Read;
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::ktx2::note_fs_op_on_current_thread();
     let err = |e: std::io::Error| {
         let msg = format!("{}: {e}", path.display());
         if e.kind() == std::io::ErrorKind::NotFound { DecodeFailure::not_found(msg) } else { DecodeFailure::from(ImageError(msg)) }
@@ -354,11 +431,13 @@ pub(crate) fn hash_limits(hash: &mut blake3::Hasher, limits: ImageLimits) {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
     decode_with_limits_alive(Arc::from(bytes), ImageLimits::new(), &|| true).expect("always alive")
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn decode_scaled(bytes: &[u8], max_px: u32) -> Result<Decoded, ImageError> {
     decode_scaled_with_limits_alive(Arc::from(bytes), max_px, ImageLimits::new(), &|| true).expect("always alive")
 }
@@ -473,7 +552,7 @@ fn decode_alive(
             }
         }
         if !alive() { return None; }
-        match decode_still_raster_with_limits(&bytes, limits, max_px, alive) {
+        match raster::decode_still_raster_with_limits(&bytes, limits, max_px, alive) {
             Some(Ok(v)) => v,
             Some(Err(e)) => return Some(Err(e)),
             None => return None,
@@ -490,197 +569,6 @@ pub(crate) type DecodedRgba = (u32, u32, Vec<u8>, ColorGamut);
 #[inline(never)]
 fn over_budget() -> ImageError {
     ImageError("image exceeds pixel budget".into())
-}
-
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-fn decode_still_raster_with_limits(
-    bytes: &[u8],
-    budget: ImageLimits,
-    max_px: Option<u32>,
-    alive: &dyn Fn() -> bool,
-) -> Option<Result<DecodedRgba, ImageError>> {
-    if let Some(max_px) = max_px {
-        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            match crate::scaled::decode_png_scaled(bytes, budget, max_px, alive) {
-                crate::scaled::ScaledDecodeOutcome::Decoded(res) => return Some(res),
-                crate::scaled::ScaledDecodeOutcome::Cancelled => return None,
-                crate::scaled::ScaledDecodeOutcome::Fallback => {}
-            }
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if bytes.starts_with(&[0xff, 0xd8]) {
-            match crate::scaled::decode_jpeg_scaled(bytes, budget, max_px) {
-                crate::scaled::ScaledDecodeOutcome::Decoded(res) => return Some(res),
-                crate::scaled::ScaledDecodeOutcome::Cancelled => return None,
-                crate::scaled::ScaledDecodeOutcome::Fallback => {}
-            }
-        }
-    }
-    if !alive() {
-        return None;
-    }
-    Some(decode_still_raster_image_crate(bytes, budget, max_px))
-}
-
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-pub(crate) fn decode_still_raster_image_crate(
-    bytes: &[u8],
-    budget: ImageLimits,
-    max_px: Option<u32>,
-) -> Result<DecodedRgba, ImageError> {
-    if crate::exr::is_exr(bytes) {
-        #[cfg(not(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
-        return Err(ImageError("OpenEXR images need rune's `exr` feature".into()));
-        #[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]
-        {
-            let exr_budget = if max_px.is_some() { budget.for_source_decode() } else { budget };
-            let (_w, _h) = crate::exr::dimensions_with_limits(bytes, exr_budget)?;
-        }
-    }
-    use image::ImageDecoder;
-    let error = |e: image::ImageError| ImageError(e.to_string());
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format().map_err(|e| ImageError(e.to_string()))?;
-    let source_side = if max_px.is_some() { budget.max_source_side() } else { budget.max_side() };
-    let source_alloc = if max_px.is_some() { budget.max_source_alloc() } else { budget.max_alloc() };
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(source_side);
-    limits.max_image_height = Some(source_side);
-    limits.max_alloc = Some(source_alloc);
-    reader.limits(limits.clone());
-    // `ImageReader::decode`, keeping the decoder to read its EXIF orientation (a phone's JPEG
-    // stores its pixels as the sensor saw them and says how to turn them upright).
-    let mut decoder = reader.into_decoder().map_err(error)?;
-    let (dw, dh) = decoder.dimensions();
-    let total_bytes = decoder.total_bytes();
-    if let Some(max_px) = max_px {
-        if !budget.source_fits_dimensions(dw, dh) {
-            return Err(over_budget());
-        }
-        let (tw, th) = mips::scaled_dimensions(dw, dh, max_px);
-        if !budget.fits(tw, th, 4) {
-            return Err(over_budget());
-        }
-        let is_rgb8_downscale = decoder.color_type() == image::ColorType::Rgb8 && (tw, th) != (dw, dh);
-        let bpp = if is_rgb8_downscale { 3 } else { 4 };
-        if !budget.source_fits_alloc(dw, dh, bpp) || total_bytes > source_alloc {
-            return Err(over_budget());
-        }
-    } else if !budget.fits(dw, dh, 4) || total_bytes > source_alloc {
-        return Err(over_budget());
-    }
-    limits.reserve(total_bytes).map_err(error)?;
-    decoder.set_limits(limits).map_err(error)?;
-    let mut orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    if orientation == image::metadata::Orientation::NoTransforms && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        orientation = crate::scaled::png_exif_orientation(bytes);
-    }
-    let icc = decoder.icc_profile().ok().flatten();
-    let cicp = icc::png_cicp_gamut(bytes);
-    let image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
-    let (w, h) = (image.width(), image.height());
-    let (tw, th) = max_px.map_or((w, h), |max_px| mips::scaled_dimensions(w, h, max_px));
-    if (tw, th) != (w, h) {
-        // Downsample in sensor coordinates before applying EXIF orientation so rotating a large
-        // source operates on the small output buffer rather than duplicating a full-size frame.
-        let (sw, sh, rgba, gamut) = match image {
-            // Skip the full-size RGBA8 intermediate for opaque RGB8 images that are downscaling:
-            // classify/convert ICC in place on the 3-byte RGB8 buffer and resample directly to RGBA8.
-            image::DynamicImage::ImageRgb8(rgb) => {
-                let mut raw = rgb.into_raw();
-                let gamut = icc::apply_rgb(icc.as_deref(), cicp, &mut raw);
-                let (sw, sh, rgba) = mips::downsample_rgb_to_rgba_with_max_source(w, h, &raw, tw, th, source_side)?;
-                (sw, sh, rgba, gamut)
-            }
-            image::DynamicImage::ImageRgb32F(rgb) => {
-                let (sw, sh, rgba) = crate::exr::downsample_linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw(), tw, th)?;
-                (sw, sh, rgba, ColorGamut::Srgb)
-            }
-            image::DynamicImage::ImageRgba32F(rgba) => {
-                let (sw, sh, rgba) = crate::exr::downsample_linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw(), tw, th)?;
-                (sw, sh, rgba, ColorGamut::Srgb)
-            }
-            other => {
-                let mut raw = other.into_rgba8().into_raw();
-                let gamut = icc::apply_rgba(icc.as_deref(), cicp, &mut raw);
-                let (sw, sh, rgba) = mips::downsample_rgba_to_with_max_source(w, h, raw, tw, th, source_side)?;
-                (sw, sh, rgba, gamut)
-            }
-        };
-        let (ow, oh, rgba) = crate::scaled::apply_orientation_rgba(sw, sh, rgba, orientation)?;
-        if !budget.fits(ow, oh, 4) {
-            return Err(over_budget());
-        }
-        Ok((ow, oh, rgba, gamut))
-    } else {
-        let mut image = image;
-        image.apply_orientation(orientation);
-        let (w, h) = (image.width(), image.height());
-        if !budget.fits(w, h, 4) {
-            return Err(over_budget());
-        }
-        let (raw, gamut) = match image {
-            image::DynamicImage::ImageRgb32F(rgb) => (
-                crate::exr::linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw())?,
-                ColorGamut::Srgb,
-            ),
-            image::DynamicImage::ImageRgba32F(rgba) => (
-                crate::exr::linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw())?,
-                ColorGamut::Srgb,
-            ),
-            other => {
-                let mut raw = other.into_rgba8().into_raw();
-                let gamut = icc::apply_rgba(icc.as_deref(), cicp, &mut raw);
-                (raw, gamut)
-            }
-        };
-        let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
-        if expected != Some(raw.len()) {
-            return Err(ImageError("RGBA image dimensions or byte length are invalid".into()));
-        }
-        Ok((w, h, raw, gamut))
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
-fn decode_still_raster_with_limits(
-    _bytes: &[u8],
-    _budget: ImageLimits,
-    _max_px: Option<u32>,
-    _alive: &dyn Fn() -> bool,
-) -> Option<Result<DecodedRgba, ImageError>> {
-    Some(Err(ImageError("Rust raster decoding is disabled on wasm32 without the `png` feature".into())))
-}
-
-/// A PNG decoded to 8-bit RGBA by the PNG decoder alone. `image::load_from_memory_with_format`
-/// dispatches on the format at run time, which links every codec the crate is built with (JPEG,
-/// WebP, GIF, BMP, ICO) into an app that only ever reads PNGs from the clipboard or a cursor.
-/// The same decoder and limits as that call's PNG arm, with embedded RGB ICC profiles converted
-/// to sRGB.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-#[doc(hidden)]
-pub fn png_rgba8(bytes: &[u8]) -> image::ImageResult<image::RgbaImage> {
-    use image::ImageDecoder;
-    let mut decoder = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), image::Limits::default())?;
-    let icc = decoder.icc_profile().ok().flatten();
-    let cicp = icc::png_cicp_gamut(bytes);
-    let mut rgba = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
-    match cicp {
-        Some(ColorGamut::DisplayP3) => mips::convert_straight_p3_to_srgb(&mut rgba),
-        Some(ColorGamut::Bt2020) => mips::convert_straight_bt2020_to_srgb(&mut rgba),
-        Some(ColorGamut::Srgb) => {}
-        None => icc::convert_rgba_to_srgb(icc.as_deref(), &mut rgba),
-    }
-    Ok(rgba)
-}
-
-/// Decodes PNG bytes into straight-alpha sRGB RGBA8 `(width, height, bytes)` without exposing
-/// `image::RgbaImage` to downstream crates (used by `rune-text` for `sbix`/`CBDT` emoji strikes).
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-#[doc(hidden)]
-pub fn png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let img = png_rgba8(bytes).ok()?;
-    Some((img.width(), img.height(), img.into_raw()))
 }
 
 pub(crate) fn icns_png_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<&[u8], ImageError> {

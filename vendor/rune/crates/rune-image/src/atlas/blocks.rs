@@ -122,10 +122,7 @@ impl ImageAtlas {
             slot.frame = 0;
             slot.gamut = gamut;
             slot.static_rgba = false;
-            #[cfg(debug_assertions)]
-            {
-                self.copies += 1;
-            }
+            self.copies += 1;
             let page = &mut self.pages[page_idx];
             if !page.data().is_empty() {
                 page.drop_cpu_data();
@@ -137,9 +134,11 @@ impl ImageAtlas {
                 page.full_upload = false;
                 page.dirty = None;
                 page.gpu_uploaded = true;
+                page.pending_adopt = true;
                 page.pending.clear();
             } else if let Some(frame_data) = data {
                 page.full_upload = true;
+                page.pending_adopt = false;
                 page.queue_pending(PendingWrite {
                     x: 0,
                     y: 0,
@@ -151,6 +150,7 @@ impl ImageAtlas {
                     slot_h: mh,
                     level,
                     frame: 0,
+                    disjoint: false,
                     data: PendingData::Frame(frame_data),
                 });
                 page.mark_dirty_rows(0, mh);
@@ -163,6 +163,7 @@ impl ImageAtlas {
             premultiplied: meta.premultiplied,
             gamut,
             linear: !meta.srgb,
+            opaque: false,
         };
         let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: meta.gpu_alloc_id, limit, placed });
         self.sync_gauge();
@@ -271,10 +272,7 @@ impl ImageAtlas {
             slot.frame = 0;
             slot.gamut = gamut;
             slot.static_rgba = false;
-            #[cfg(debug_assertions)]
-            {
-                self.copies += 1;
-            }
+            self.copies += 1;
             let page = &mut self.pages[page_idx];
             if !page.data().is_empty() {
                 page.drop_cpu_data();
@@ -294,6 +292,7 @@ impl ImageAtlas {
                 slot_h: mh,
                 level,
                 frame: 0,
+                disjoint: false,
                 data: PendingData::Frame(data),
             });
             page.mark_dirty_rows(0, mh);
@@ -305,6 +304,7 @@ impl ImageAtlas {
             premultiplied: blocks.premultiplied,
             gamut,
             linear: !blocks.srgb,
+            opaque: false,
         };
         let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         self.sync_gauge();
@@ -358,6 +358,7 @@ impl ImageAtlas {
                 premultiplied: bmeta.premultiplied,
                 gamut,
                 linear: !bmeta.srgb,
+                opaque: false,
             };
             let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
@@ -411,6 +412,7 @@ impl ImageAtlas {
                 premultiplied: bmeta.premultiplied,
                 gamut,
                 linear: !bmeta.srgb,
+                opaque: false,
             };
             let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
@@ -461,6 +463,7 @@ impl ImageAtlas {
             page.full_upload = false;
             page.resized = false;
             page.gpu_uploaded = true;
+            page.pending_adopt = false;
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
@@ -486,6 +489,7 @@ impl ImageAtlas {
             page.full_upload = false;
             page.resized = false;
             page.gpu_uploaded = true;
+            page.pending_adopt = false;
             page.dirty_rects.clear();
             page.dirty_overflow = false;
         }

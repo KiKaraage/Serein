@@ -53,10 +53,14 @@ pub(in crate::window) struct Native {
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
     /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC) at rest.
     pub(in crate::window) copy_src: super::MetalCopySrc,
+    /// Dynamic `CompositeAlphaMode::PostMultiplied` state for `El::native_view_under` on opaque windows.
+    pub(in crate::window) metal_alpha: super::MetalAlpha,
     /// Coalesced, generation-scoped completion wake for native Metal GPU-slot backpressure.
     pub(in crate::window) slot_wake: super::MetalSlotWake,
     /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
     pub(in crate::window) mode: crate::window::macos::SurfaceMode,
+    /// Whether its accessibility adapter waits past Frame 1 flush (`finish_macos_post_frame_setup`).
+    pub(in crate::window) a11y_start: A11yStart,
     /// Forgets the window's traffic-light spot.
     pub(in crate::window) _spot: crate::platform::macos::traffic_lights::Spot,
     /// Forgets the window's drag-destination state.
@@ -186,6 +190,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) drag_sync: crate::platform::win32::DragHitSync,
     /// Whether other windows cover it whole, as the last frame that looked found (`look`).
     pub(in crate::window) look: crate::window::win32::look::Look,
+    /// Opt-in Win11 `DCompositionWaitForCompositorClock` pacer and `FlipSequentialGuard`.
+    pub(in crate::window) compositor_pace: crate::window::win32::compositor_pace::CompositorPace,
     /// Whether its swap chain can take the next frame (`slot`).
     pub(in crate::window) slot: crate::window::win32::slot::Slot,
     /// DXGI swap-chain presentation timestamp tracker for `App::on_frame_presented`.
@@ -200,8 +206,12 @@ pub(in crate::window) struct Native {
     /// `mode` so `DesktopWindowTarget` closes before `Handover` drops.
     #[cfg(feature = "windows-system-material")]
     pub(in crate::window) materials: crate::system_material::windows::Materials,
-    /// Hosted `El::native_view` child `HWND` containers above the window's surface.
+    /// Hosted `El::native_view` child `HWND` containers and DirectComposition under-visuals.
+    /// Declared before `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
     pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
+    /// Dynamic `CompositeAlphaMode::PreMultiplied` state for `El::native_view_under` on opaque
+    /// DirectComposition windows.
+    pub(in crate::window) under_alpha: crate::window::win32::alpha::WinUnderAlpha,
     /// Playing clips shown on their own layer under the UI (`video_layer`). Declared before
     /// `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
     #[cfg(feature = "media")]
@@ -228,10 +238,10 @@ pub(in crate::window) struct Native {
     pub(in crate::window) last_maximized: bool,
 }
 
-/// When a window's accessibility adapter is made: with the window (Windows, a screen reader is
-/// running), or in the loop's first turn after the first frame. Linux always waits: AT-SPI's
-/// adapter spawns a D-Bus thread and connects to the session bus, which launch must not carry.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+/// When a window's accessibility adapter is made: with the window (Windows / macOS when an
+/// assistive client is active), or after the first frame (Windows/Linux on the next turn; macOS
+/// right after `flush_launch_transaction()` in the same startup turn).
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::window) enum A11yStart {
     #[default]
@@ -239,9 +249,10 @@ pub(in crate::window) enum A11yStart {
     AfterFirstFrame,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 impl A11yStart {
     /// Whether the adapter is still owed, given whether the first frame is up.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(in crate::window) fn owed(self, first_frame_ready: bool) -> bool {
         self == Self::AfterFirstFrame && first_frame_ready
     }

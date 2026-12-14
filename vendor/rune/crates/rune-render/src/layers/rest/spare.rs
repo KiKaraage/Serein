@@ -11,6 +11,10 @@ pub const WARM_SPARE_BYTES: u64 = 1024 * 1024;
 /// (`Renderer::trim_unused`), allowing `LayerSlabs` to shrink back to `INITIAL_CAPACITY`.
 pub const WARM_SPARE_TARGETS: usize = 4;
 
+/// Tighter warm spare target cap kept on integrated GPUs (`SparePolicy::INTEGRATED_GPU`) during
+/// explicit post-close cold trims (`Renderer::trim_spare_to_warm`).
+pub const IGPU_WARM_SPARE_TARGETS: usize = 2;
+
 /// Drawn frames an unused spare layer target stays warm before frame-cadence expiry or a periodic
 /// active soft trim (`Renderer::trim_unused`) evicts it (`120` frames ≈ `0.73 s` at `165 Hz`,
 /// `2.0 s` at `60 Hz`; frame-cadence sweep on `(stamp & 15) == 0` reclaims within `120–135` frames).
@@ -123,6 +127,32 @@ impl Layers {
         }
     }
 
+    /// Immediately evicts spare layer targets individually exceeding `max_bytes` and then drops
+    /// least-recently-used spares (breaking ties by highest slab slot index) until
+    /// `spare.len() <= max_targets` and total spare bytes `<= max_bytes`, without waiting for
+    /// `SPARE_TRIM_GRACE_FRAMES`.
+    pub fn trim_spare_to(&mut self, max_targets: usize, max_bytes: u64) {
+        let mut bytes: u64 = 0;
+        self.spare.retain(|t| {
+            let b = Renderer::target_bytes(t);
+            let keep = b <= max_bytes;
+            if keep {
+                bytes += b;
+            }
+            keep
+        });
+        while bytes > max_bytes || self.spare.len() > max_targets {
+            let oldest = self
+                .spare
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, t)| (t.last_used, std::cmp::Reverse(t.slab_slot.index())))
+                .expect("non-empty spare pool while over cap")
+                .0;
+            bytes -= Renderer::target_bytes(&self.spare.swap_remove(oldest));
+        }
+    }
+
     /// Reassigns any parked spare target holding a high slab slot into a strictly lower free slot
     /// when `LayerSlabs` exceeds `INITIAL_CAPACITY`, returning `true` if any spare moved (with its
     /// `slab_gen` invalidated so `rebind_stale_slab_targets` refreshes its `base` bind group).
@@ -166,7 +196,8 @@ impl Layers {
             .saturating_add(vec_cap_bytes(&self.hazards.scopes))
             .saturating_add(vec_cap_bytes(&self.tiled.active))
             .saturating_add(vec_cap_bytes(&self.tiled.retained))
-            .saturating_add(vec_cap_bytes(&self.tiled.by_layer));
+            .saturating_add(vec_cap_bytes(&self.tiled.by_layer))
+            .saturating_add(self.blur_atlas.scratch.heap_bytes());
         for al in &self.tiled.active {
             bytes = bytes.saturating_add(vec_cap_bytes(&al.tiles));
             for tile in &al.tiles {
@@ -209,7 +240,7 @@ impl Renderer {
         let sweep_due = (stamp & 15) == 0;
         let mut evicted = if sweep_due {
             self.layers
-                .expire_aged_spares(stamp, SPARE_TRIM_GRACE_FRAMES)
+                .expire_aged_spares(stamp, self.layers.spare_policy.trim_grace_frames)
         } else {
             0
         };
@@ -236,6 +267,24 @@ impl Renderer {
         if self.maybe_expire_aged_spares(device) {
             self.sync_layers_and_staging_gauges();
         }
+    }
+
+    /// Post-close cold trim (`Tx::request_cold_trim`): immediately trims parked `Layers::spare`
+    /// targets down to the warm floor (`<= 1 MiB` SDR / `<= 2 MiB` HDR, `<= 4` targets on discrete
+    /// GPUs or `<= 2` targets on integrated GPUs) without waiting for `SPARE_TRIM_GRACE_FRAMES` or
+    /// `REST_AFTER`, compacts surviving slab slots, and updates layer/staging CPU gauges.
+    pub fn trim_spare_to_warm(&mut self) {
+        let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
+        let max_targets = if self.layers.spare_policy == SparePolicy::INTEGRATED_GPU {
+            IGPU_WARM_SPARE_TARGETS
+        } else {
+            WARM_SPARE_TARGETS
+        };
+        let max_bytes = warm_spare_bytes(bpp);
+        self.layers.trim_spare_to(max_targets, max_bytes);
+        self.trim_layer_slabs();
+        self.layers.forget_descriptors();
+        self.sync_layers_and_staging_gauges();
     }
 
     /// Syncs this renderer's per-owner `rune.render.staging_cpu` lease from `&self`.
@@ -563,6 +612,290 @@ mod tests {
             spare_bytes,
             SparePolicy::INTEGRATED_GPU.max_bytes_for_bpp(4),
             "iGPU SDR spare pool must cap 3 MiB down to exact 2 MiB (4 x 512 KiB)",
+        );
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn trim_spare_to_warm_enforces_discrete_and_igpu_floors_immediately() {
+        use bytemuck::Zeroable;
+
+        use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
+
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let mk_group = |x: f32, y: f32, w: f32, h: f32| -> [Instance; 3] {
+            let rect = Instance {
+                rect: [x, y, w, h],
+                fill: [0.2, 0.5, 0.8, 1.0],
+                params: [0.0, KIND_RECT, 0.0, 0.0],
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            };
+            [
+                Instance::begin_layer(
+                    [x, y, w, h],
+                    NO_CLIP,
+                    LayerSpec {
+                        opacity: 0.5,
+                        ..Default::default()
+                    },
+                ),
+                rect,
+                Instance::end_layer(),
+            ]
+        };
+
+        // 1. Discrete GPU policy: 6 parked small spares trim immediately to WARM_SPARE_TARGETS (4).
+        let mut discrete = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        discrete.layers.spare_policy = SparePolicy::STANDARD;
+        let six_small: Vec<Instance> = (0..6)
+            .flat_map(|i| mk_group(i as f32 * 140.0 + 4.0, 4.0, 120.0, 60.0))
+            .collect();
+        discrete.prepare_layers(&device, &queue, &six_small, (1024, 128));
+        discrete.prepare_layers(&device, &queue, &[], (1024, 128));
+        assert_eq!(discrete.spare_layers(), 6);
+        discrete.trim_spare_to_warm();
+        assert_eq!(
+            discrete.spare_layers(),
+            WARM_SPARE_TARGETS,
+            "discrete trim_spare_to_warm must trim immediately to WARM_SPARE_TARGETS",
+        );
+
+        // 2. Integrated GPU policy: 6 small spares trim immediately to IGPU_WARM_SPARE_TARGETS (2).
+        let mut igpu = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        igpu.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
+        igpu.prepare_layers(&device, &queue, &six_small, (1024, 128));
+        igpu.prepare_layers(&device, &queue, &[], (1024, 128));
+        assert_eq!(igpu.spare_layers(), 6);
+        igpu.trim_spare_to_warm();
+        assert_eq!(
+            igpu.spare_layers(),
+            IGPU_WARM_SPARE_TARGETS,
+            "iGPU trim_spare_to_warm must trim immediately to <= 2 targets",
+        );
+
+        // 3. Integrated GPU SDR byte cap: 4 x 512 KiB spares (2 MiB) trim to <= 1 MiB / <= 2 targets.
+        let mut igpu_bytes = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        igpu_bytes.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
+        let four_med: Vec<Instance> = (0..4)
+            .flat_map(|i| {
+                mk_group(
+                    (i % 2) as f32 * 512.0 + 4.0,
+                    (i / 2) as f32 * 256.0 + 4.0,
+                    500.0,
+                    240.0,
+                )
+            })
+            .collect();
+        igpu_bytes.prepare_layers(&device, &queue, &four_med, (1024, 512));
+        igpu_bytes.prepare_layers(&device, &queue, &[], (1024, 512));
+        assert_eq!(igpu_bytes.spare_layers(), 4);
+        igpu_bytes.trim_spare_to_warm();
+        let bytes_after: u64 = igpu_bytes
+            .layers
+            .spare
+            .iter()
+            .map(Renderer::target_bytes)
+            .sum();
+        assert!(igpu_bytes.spare_layers() <= IGPU_WARM_SPARE_TARGETS);
+        assert!(
+            bytes_after <= warm_spare_bytes(4),
+            "iGPU SDR trim_spare_to_warm must cap spares at <= 1 MiB (got {bytes_after})",
+        );
+    }
+
+    #[test]
+    fn mobile_tbdr_policy_selects_mobile_hardware_gpus_and_preserves_desktop_igpu_cap() {
+        let info = |backend, device_type, vendor, name: &str| wgpu::AdapterInfo {
+            name: name.into(),
+            vendor,
+            ..wgpu::AdapterInfo::new(device_type, backend)
+        };
+
+        let adreno = info(
+            wgpu::Backend::Vulkan,
+            wgpu::DeviceType::IntegratedGpu,
+            rune_gpu::present_policy::QUALCOMM_VENDOR_ID,
+            "Adreno (TM) 740",
+        );
+        let mali_gles = info(
+            wgpu::Backend::Gl,
+            wgpu::DeviceType::Other,
+            rune_gpu::present_policy::ARM_VENDOR_ID,
+            "Mali-G715",
+        );
+        let apple_a = info(
+            wgpu::Backend::Metal,
+            wgpu::DeviceType::IntegratedGpu,
+            0x106B,
+            "Apple A18 Pro",
+        );
+        let swiftshader = info(
+            wgpu::Backend::Vulkan,
+            wgpu::DeviceType::Cpu,
+            0x1AE0,
+            "SwiftShader Device (LLVM 16.0.0)",
+        );
+        let desktop_intel = info(
+            wgpu::Backend::Dx12,
+            wgpu::DeviceType::IntegratedGpu,
+            rune_gpu::present_policy::INTEL_VENDOR_ID,
+            "Intel(R) Iris(R) Xe Graphics",
+        );
+        let desktop_adreno = info(
+            wgpu::Backend::Dx12,
+            wgpu::DeviceType::IntegratedGpu,
+            rune_gpu::present_policy::QUALCOMM_VENDOR_ID,
+            "Qualcomm(R) Adreno(TM) X1-85 GPU",
+        );
+
+        for mobile_hw in [&adreno, &mali_gles, &apple_a] {
+            let p = SparePolicy::for_adapter_info_for_target(mobile_hw, true);
+            assert_eq!(p, SparePolicy::MOBILE_TBDR, "mobile hardware {}", mobile_hw.name);
+            assert_eq!(p.max_targets, MOBILE_TBDR_MAX_SPARE_TARGETS);
+            assert_eq!(p.max_bytes_for_bpp(4), 16 * 1024 * 1024);
+            assert_eq!(p.max_bytes_for_bpp(8), 32 * 1024 * 1024);
+            assert_eq!(p.trim_grace_frames, MOBILE_TBDR_SPARE_GRACE_FRAMES);
+            assert_eq!(p.excess_trim_grace_frames, None);
+        }
+        assert_eq!(
+            SparePolicy::for_adapter_info_for_target(&swiftshader, true),
+            SparePolicy::STANDARD,
+            "mobile software CPU adapter must not take MOBILE_TBDR",
+        );
+        for desktop_igpu in [&desktop_intel, &desktop_adreno] {
+            let p = SparePolicy::for_adapter_info_for_target(desktop_igpu, false);
+            assert_eq!(p, SparePolicy::INTEGRATED_GPU);
+            assert_eq!(p.max_bytes_for_bpp(4), 2 * 1024 * 1024);
+        }
+        for desktop_apple in [
+            info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, 0x106B, "Apple M4"),
+            info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, 0, "Apple M4"),
+        ] {
+            assert_eq!(SparePolicy::for_adapter_info_for_target(&desktop_apple, false), SparePolicy::STANDARD);
+        }
+        for intel_metal in [
+            info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, rune_gpu::present_policy::INTEL_VENDOR_ID, "Intel(R) Iris(TM) Plus Graphics 655"),
+            info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, 0, "Intel(R) UHD Graphics 630"),
+        ] {
+            assert_eq!(SparePolicy::for_adapter_info_for_target(&intel_metal, false), SparePolicy::INTEGRATED_GPU);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mobile_tbdr_retains_fullscreen_sheet_spare_across_reopen_and_releases_on_give_back() {
+        use bytemuck::Zeroable;
+
+        use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
+
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let viewport = (1220u32, 2712u32);
+        let sheet = [
+            Instance::begin_layer(
+                [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
+                NO_CLIP,
+                LayerSpec {
+                    opacity: 0.9,
+                    ..Default::default()
+                },
+            ),
+            Instance {
+                rect: [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
+                fill: [0.1, 0.1, 0.12, 1.0],
+                params: [0.0, KIND_RECT, 0.0, 0.0],
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            },
+            Instance::end_layer(),
+        ];
+
+        // 1. Mobile TBDR keeps the ~12.6 MiB (1280x2752 bucketed = 13.44 MiB) SDR target parked
+        //    across sheet close, holds it past 120 frames, recycles it on reopen with zero new
+        //    allocation, and drops it immediately on give_back().
+        let mut mobile = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        if mobile.max_texture_dim < 2752 {
+            return;
+        }
+        mobile.layers.spare_policy = SparePolicy::MOBILE_TBDR;
+        mobile.prepare_layers(&device, &queue, &sheet, viewport);
+        let allocs_after_first_open = mobile.layers.allocations;
+        assert_eq!(allocs_after_first_open, 1);
+        mobile.prepare_layers(&device, &queue, &[], viewport);
+        assert_eq!(mobile.spare_layers(), 1, "MOBILE_TBDR must retain 1220x2712 SDR sheet spare");
+        let spare_bytes = Renderer::target_bytes(&mobile.layers.spare[0]);
+        assert!(spare_bytes >= u64::from(viewport.0) * u64::from(viewport.1) * 4);
+        assert!(spare_bytes <= SparePolicy::MOBILE_TBDR.max_bytes_for_bpp(4));
+
+        // Stays warm past desktop's 120-frame grace while foregrounded.
+        let parked_stamp = mobile.layers.spare[0].last_used;
+        while mobile.layers.frame_stamp < parked_stamp + SPARE_TRIM_GRACE_FRAMES + 32 {
+            mobile.tick_retained_age_and_expire_spares(&device);
+        }
+        assert_eq!(
+            mobile.spare_layers(),
+            1,
+            "MOBILE_TBDR spare must stay warm past 120 frames while foregrounded",
+        );
+
+        // Reopening the sheet recycles the parked spare with zero new texture allocation.
+        mobile.prepare_layers(&device, &queue, &sheet, viewport);
+        assert_eq!(mobile.spare_layers(), 0);
+        assert_eq!(
+            mobile.layers.allocations,
+            allocs_after_first_open,
+            "reopening sheet must recycle spare without allocating a new texture",
+        );
+
+        // Offscreen -> Inline -> Offscreen (e.g. sheet settles to opacity 1.0 then animates
+        // again) must also park and recycle through Planner::decide_with_target_cap without
+        // hitting desktop's 8 MiB SDR cap or allocating a new texture.
+        let inline_sheet = [
+            Instance::begin_layer(
+                [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
+                NO_CLIP,
+                LayerSpec {
+                    opacity: 1.0,
+                    ..Default::default()
+                },
+            ),
+            sheet[1],
+            Instance::end_layer(),
+        ];
+        mobile.prepare_layers(&device, &queue, &inline_sheet, viewport);
+        assert_eq!(
+            mobile.spare_layers(),
+            1,
+            "MOBILE_TBDR must park 1220x2712 target when sheet settles inline",
+        );
+        mobile.prepare_layers(&device, &queue, &sheet, viewport);
+        assert_eq!(mobile.spare_layers(), 0);
+        assert_eq!(
+            mobile.layers.allocations,
+            allocs_after_first_open,
+            "Offscreen -> Inline -> Offscreen must recycle parked sheet target with zero alloc",
+        );
+
+        // Closing and calling give_back() (rest / onTrimMemory / backgrounding) releases it.
+        mobile.prepare_layers(&device, &queue, &[], viewport);
+        assert_eq!(mobile.spare_layers(), 1);
+        let mut resident = std::collections::HashMap::new();
+        let images = rune_image::pixels::ImageAtlas::default();
+        mobile.give_back(false, &mut resident, &images);
+        assert_eq!(mobile.spare_layers(), 0, "give_back() must release parked mobile spares");
+
+        // 2. Desktop IntegratedGpu keeps its tight 2 MiB SDR cap and drops the 1220x2712 target.
+        let mut igpu = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        igpu.layers.spare_policy = SparePolicy::INTEGRATED_GPU;
+        igpu.prepare_layers(&device, &queue, &sheet, viewport);
+        igpu.prepare_layers(&device, &queue, &[], viewport);
+        assert_eq!(
+            igpu.spare_layers(),
+            0,
+            "desktop IntegratedGpu must keep its 2 MiB SDR cap and drop 1220x2712 targets",
         );
     }
 }

@@ -48,16 +48,10 @@ impl ImageAtlas {
     /// Routes any `<= 64 px` tail mip `level` through the device-shared tail pool when a live
     /// device uploader or published tail exists, returning `Some(result)` if handled (preventing
     /// any UI-thread fallback tail upload) or `None` to use per-atlas CPU/`wasm32` fallback.
-    fn try_place_device_tail(
-        &mut self,
-        pixels: &Pixels,
-        level: usize,
-        limit: u32,
-        generation: u64,
-        mark_drawn: bool,
-    ) -> Option<Option<(Placed, Option<f64>, Option<Held>)>> {
+    #[allow(clippy::too_many_arguments)]
+    fn try_place_device_tail(&mut self, pixels: &Pixels, level: usize, limit: u32, generation: u64, opaque: bool, mark_drawn: bool) -> Option<Option<(Placed, Option<f64>, Option<Held>)>> {
         if let Some(tail) = self.lookup_published_tail_level(pixels, generation, level) {
-            return Some(self.place_published_tail(pixels, tail, limit, mark_drawn));
+            return Some(self.place_published_tail(pixels, tail, limit, opaque, mark_drawn));
         }
         if self.backing == Backing::Gpu
             && let Some(device_key) = self.gpu_device_key
@@ -65,11 +59,11 @@ impl ImageAtlas {
         {
             let _ = crate::gpu_upload::dispatch_gpu_tail_level_for_pixels(pixels, device_key, level);
             if let Some(tail) = self.lookup_published_tail_level(pixels, generation, level) {
-                return Some(self.place_published_tail(pixels, tail, limit, mark_drawn));
+                return Some(self.place_published_tail(pixels, tail, limit, opaque, mark_drawn));
             }
             if let Some(fallback) = self.lookup_published_tail(pixels, generation) {
                 return Some(
-                    self.place_published_tail(pixels, fallback, limit, mark_drawn)
+                    self.place_published_tail(pixels, fallback, limit, opaque, mark_drawn)
                         .map(|(p, _, _)| (p, None, None)),
                 );
             }
@@ -77,7 +71,7 @@ impl ImageAtlas {
         }
         if let Some(fallback) = self.lookup_published_tail(pixels, generation) {
             return Some(
-                self.place_published_tail(pixels, fallback, limit, mark_drawn)
+                self.place_published_tail(pixels, fallback, limit, opaque, mark_drawn)
                     .map(|(p, _, _)| (p, None, None)),
             );
         }
@@ -86,13 +80,7 @@ impl ImageAtlas {
 
     /// Binds a device-shared GPU tail (`PublishedTail`) into this atlas in O(1) with zero CPU
     /// copies and zero UI-thread GPU writes.
-    pub(super) fn place_published_tail(
-        &mut self,
-        pixels: &Pixels,
-        tail: PublishedTail,
-        limit: u32,
-        mark_drawn: bool,
-    ) -> Option<(Placed, Option<f64>, Option<Held>)> {
+    pub(super) fn place_published_tail(&mut self, pixels: &Pixels, tail: PublishedTail, limit: u32, opaque: bool, mark_drawn: bool) -> Option<(Placed, Option<f64>, Option<Held>)> {
         if !tail.is_live() {
             return None;
         }
@@ -189,21 +177,8 @@ impl ImageAtlas {
             let _ = self.touch_slot_key(key);
         }
 
-        let placed = Placed {
-            rect: [x, y, w, h],
-            page: page_idx,
-            premultiplied,
-            gamut: tail.gamut,
-            linear,
-        };
-        let held = Some(Held {
-            id: pixels.id,
-            level: tail.level,
-            generation: tail.generation,
-            gpu_alloc_id: 0,
-            limit,
-            placed,
-        });
+        let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied, gamut: tail.gamut, linear, opaque: opaque && matches!(tail.meta, TailPageMeta::Rgba8) };
+        let held = Some(Held { id: pixels.id, level: tail.level, generation: tail.generation, gpu_alloc_id: 0, limit, placed });
         self.sync_gauge();
         Some((placed, None, held))
     }
@@ -269,6 +244,7 @@ impl ImageAtlas {
         limit: u32,
         generation: u64,
         gamut: ColorGamut,
+        opaque: bool,
         data: Option<FrameData>,
         decoded: Option<&Arc<Decoded>>,
         gpu_only: Option<&Arc<GpuOnlyImage>>,
@@ -277,7 +253,7 @@ impl ImageAtlas {
         if w == 0 || h == 0 || w > limit || h > limit {
             return None;
         }
-        if let Some(placed) = self.try_place_device_tail(pixels, level, limit, generation, mark_drawn) {
+        if let Some(placed) = self.try_place_device_tail(pixels, level, limit, generation, opaque, mark_drawn) {
             return placed;
         }
         let key = (pixels.id, level);
@@ -305,6 +281,7 @@ impl ImageAtlas {
                 premultiplied: true,
                 gamut: slot_gamut,
                 linear: false,
+                opaque,
             };
             let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
@@ -316,7 +293,7 @@ impl ImageAtlas {
                 handle.request_reload();
             }
             return self
-                .place_largest_resident_tail(pixels, generation, limit, true, gamut, false, mark_drawn)
+                .place_largest_resident_tail(pixels, generation, limit, true, gamut, false, opaque, mark_drawn)
                 .map(|p| (p, None, None));
         };
 
@@ -346,10 +323,7 @@ impl ImageAtlas {
             },
         );
         let page = &mut self.pages[page_idx];
-        #[cfg(debug_assertions)]
-        {
-            self.copies += 1;
-        }
+        self.copies += 1;
         let slot_rect = [x, y, w, h];
         if !page.data().is_empty() {
             let mip = decoded.mips.get(level)?;
@@ -368,8 +342,7 @@ impl ImageAtlas {
                 slot_y: y,
                 slot_w: w,
                 slot_h: h,
-                level,
-                frame: 0,
+                level, frame: 0, disjoint: false,
                 data: PendingData::Frame(frame_data),
             });
             page.mark_dirty_rows(y, y + h);
@@ -377,7 +350,7 @@ impl ImageAtlas {
         self.mark_page_dirty(page_idx);
         self.sync_budget_pages();
         self.sync_gauge();
-        let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied: true, gamut, linear: false };
+        let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied: true, gamut, linear: false, opaque };
         let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         Some((placed, None, held))
     }
@@ -405,7 +378,7 @@ impl ImageAtlas {
         if w == 0 || h == 0 || w > limit || h > limit {
             return None;
         }
-        if let Some(placed) = self.try_place_device_tail(pixels, level, limit, generation, mark_drawn) {
+        if let Some(placed) = self.try_place_device_tail(pixels, level, limit, generation, false, mark_drawn) {
             return placed;
         }
         let meta = TailPageMeta::Block { format, srgb, premultiplied };
@@ -431,6 +404,7 @@ impl ImageAtlas {
                 premultiplied,
                 gamut: slot_gamut,
                 linear: !srgb,
+                opaque: false,
             };
             let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
@@ -449,6 +423,7 @@ impl ImageAtlas {
                     premultiplied,
                     gamut,
                     !srgb,
+                    false,
                     mark_drawn,
                 )
                 .map(|p| (p, None, None));
@@ -480,10 +455,7 @@ impl ImageAtlas {
             },
         );
         let page = &mut self.pages[page_idx];
-        #[cfg(debug_assertions)]
-        {
-            self.copies += 1;
-        }
+        self.copies += 1;
         page.queue_pending(PendingWrite {
             x,
             y,
@@ -493,15 +465,14 @@ impl ImageAtlas {
             slot_y: y,
             slot_w: w,
             slot_h: h,
-            level,
-            frame: 0,
+            level, frame: 0, disjoint: false,
             data: PendingData::Frame(frame_data),
         });
         page.mark_dirty_rows(y, y + h);
         self.mark_page_dirty(page_idx);
         self.sync_budget_pages();
         self.sync_gauge();
-        let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied, gamut, linear: !srgb };
+        let placed = Placed { rect: [x, y, w, h], page: page_idx, premultiplied, gamut, linear: !srgb, opaque: false };
         let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
         Some((placed, None, held))
     }
@@ -518,6 +489,7 @@ impl ImageAtlas {
         limit: u32,
         generation: u64,
         gamut: ColorGamut,
+        opaque: bool,
         data: Option<&FrameData>,
         decoded: Option<&Arc<Decoded>>,
         gpu_only: Option<&Arc<GpuOnlyImage>>,
@@ -546,6 +518,7 @@ impl ImageAtlas {
                 limit,
                 generation,
                 gamut,
+                opaque,
                 data.cloned(),
                 Some(decoded),
                 gpu_only,
@@ -627,10 +600,11 @@ impl ImageAtlas {
         premultiplied: bool,
         gamut: ColorGamut,
         linear: bool,
+        opaque: bool,
         mark_drawn: bool,
     ) -> Option<Placed> {
         if let Some(tail) = self.lookup_published_tail(pixels, generation)
-            && let Some((placed, _, _)) = self.place_published_tail(pixels, tail, limit, mark_drawn)
+            && let Some((placed, _, _)) = self.place_published_tail(pixels, tail, limit, opaque, mark_drawn)
         {
             return Some(placed);
         }
@@ -658,12 +632,13 @@ impl ImageAtlas {
             premultiplied,
             gamut: slot.gamut.max_or(gamut),
             linear,
+            opaque,
         })
     }
 
     /// Drains pending compressed (or software-decoded RGBA8 fallback) tail sub-rectangle writes
-    /// for a non-shared fallback `TailPageMeta::Block` page, releasing `with_gpu_only(true)` CPU
-    /// buffers once uploaded.
+    /// for a `TailPageMeta::Block` page (including foreign-device shared tail fallbacks when
+    /// `force_full` is set), releasing `with_gpu_only(true)` CPU buffers once uploaded.
     #[doc(hidden)]
     pub fn drain_block_tail_uploads(
         &mut self,
@@ -673,7 +648,7 @@ impl ImageAtlas {
         mut write_rect: impl FnMut(u32, u32, u32, u32, &[u8]),
     ) -> bool {
         let Some(page) = self.pages.get_mut(index) else { return false };
-        if page.is_shared_tail_page() {
+        if page.is_shared_tail_page() && !force_full {
             return false;
         }
         let Some(TailPageMeta::Block { format, .. }) = page.tail_meta() else {
@@ -682,6 +657,7 @@ impl ImageAtlas {
         let (bw, bh) = format.block_dimensions();
         let pending = std::mem::take(&mut page.pending);
         let mut uploaded = false;
+        let mut had_missing_gpu_only = false;
         let mut to_release: Vec<(Arc<GpuOnlyImage>, Arc<Decoded>)> = Vec::new();
         let mut uploaded_slots: Vec<(u32, u32, u32, u32)> = Vec::new();
 
@@ -744,33 +720,47 @@ impl ImageAtlas {
                     let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
                     frame.data.clone()
                 };
-                match data {
-                    FrameData::Mips(dec) | FrameData::GpuOnly { decoded: Some(dec), .. } => {
-                        if let Some(blocks) = dec.blocks.as_deref() {
-                            if native_ok {
-                                if let Some(bytes) = blocks.level_bytes(level) {
-                                    write_rect(x, y, w.next_multiple_of(bw), h.next_multiple_of(bh), bytes);
-                                    uploaded = true;
-                                }
-                            } else if let Some((dw, dh, rgba)) = blocks.decode_level_raw_rgba(level) {
-                                write_rect(x, y, dw, dh, &rgba);
-                                uploaded = true;
-                            }
+                let (dec_opt, gpu_only) = match data {
+                    FrameData::Mips(dec) => (Some(dec), None),
+                    FrameData::GpuOnly { handle, decoded: Some(dec) } => (Some(dec), Some(handle)),
+                    FrameData::GpuOnly { handle, decoded: None } => {
+                        if let Some(slot) = self.slots.get_mut(&(id, level)) {
+                            slot.generation = 0;
+                        }
+                        handle.request_reload();
+                        had_missing_gpu_only = true;
+                        (None, None)
+                    }
+                    _ => (None, None),
+                };
+                if let Some(dec) = dec_opt
+                    && let Some(blocks) = dec.blocks.as_deref()
+                {
+                    let mut wrote = false;
+                    if native_ok {
+                        if let Some(bytes) = blocks.level_bytes(level) {
+                            write_rect(x, y, w.next_multiple_of(bw), h.next_multiple_of(bh), bytes);
+                            wrote = true;
+                        }
+                    } else if let Some((dw, dh, rgba)) = blocks.decode_level_raw_rgba(level) {
+                        write_rect(x, y, dw, dh, &rgba);
+                        wrote = true;
+                    }
+                    if wrote {
+                        uploaded = true;
+                        if let Some(handle) = gpu_only {
+                            to_release.push((handle, dec));
                         }
                     }
-                    FrameData::GpuOnly { handle, decoded: None } => {
-                        handle.request_reload();
-                    }
-                    _ => {}
                 }
             }
         }
 
         if let Some(page) = self.pages.get_mut(index) {
             page.dirty = None;
-            page.full_upload = false;
+            page.full_upload = had_missing_gpu_only;
             page.resized = false;
-            page.gpu_uploaded = true;
+            page.gpu_uploaded = !had_missing_gpu_only;
             page.dirty_rects.clear();
             page.dirty_overflow = false;
         }

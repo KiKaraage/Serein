@@ -35,9 +35,11 @@ impl ImageAtlas {
     #[doc(hidden)]
     pub fn take_dirty_pages(&mut self, out: &mut Vec<usize>) {
         out.clear();
+        self.dirty_whole = false;
         for index in self.dirty_pages.drain(..) {
             if let Some(page) = self.pages.get_mut(index) {
                 page.dirty_queued = false;
+                page.pending_adopt = false;
                 out.push(index);
             }
         }
@@ -166,6 +168,9 @@ impl ImageAtlas {
         self.unmanaged_pages.remove(&index);
         self.pages[index].empty();
         self.free_pages.push(index);
+        // `empty_page_at` only runs once `live_slots == 0`, so no current-frame `Kind::Image`
+        // quad can sample `index` and any unmounted previous-frame quad is already diffed by
+        // `Damage::plan`. Still mark `index` dirty so `upload_images` releases its GPU texture.
         self.mark_page_dirty(index);
     }
 

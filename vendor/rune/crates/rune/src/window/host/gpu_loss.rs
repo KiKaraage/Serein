@@ -146,6 +146,11 @@ impl Host {
                     let native = &mut w.native;
                     native.materials.on_device_loss(native.mode.handover_mut());
                 }
+                {
+                    let native = &mut w.native;
+                    native.native_views.clear_under_visuals(native.mode.handover());
+                    native.under_alpha.reset();
+                }
                 #[cfg(feature = "media")]
                 w.native.video_layers.release(w.native.mode.handover());
                 w.native.slot.reset();
@@ -244,6 +249,11 @@ impl Host {
             if invalid {
                 #[cfg(feature = "windows-system-material")]
                 { let native = &mut w.native; native.materials.on_device_loss(native.mode.handover_mut()); }
+                {
+                    let native = &mut w.native;
+                    native.native_views.clear_under_visuals(native.mode.handover());
+                    native.under_alpha.reset();
+                }
                 #[cfg(feature = "media")]
                 { let native = &mut w.native; native.video_layers.release(native.mode.handover()); }
             }
@@ -295,6 +305,7 @@ impl Host {
             wide_color_blend: self.wide_color_blend,
             wide_color_depth: self.wide_color_depth,
             vsync: self.vsync,
+            present_mode: self.present_mode,
             frame_latency: crate::window::window_frame_latency(self.frame_latency, &window),
             prewarm_effects: self.prewarm_effects,
             prewarm_shaders: &prewarm_shaders,
@@ -370,12 +381,16 @@ impl Host {
                     crate::window::win32::handover::hold_premultiplied(transparent, vendor, w.config.alpha_mode),
                 );
             }
+            w.native.under_alpha.reset();
             w.native.slot.reset();
             w.native.dxgi_present.reset();
+            if let Some((gpu, _)) = self.gpu.as_ref() {
+                w.configure_compositor_pace(gpu.backend());
+            }
             w.native.mode.rebind();
         }
         #[cfg(target_os = "macos")]
-        { w.native.present = present; w.native.prime.stop(); w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady; w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.note_surface_configured(); }
+        { w.native.present = present; w.native.prime.stop(); w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady; w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.native.metal_alpha.reset(); w.note_surface_configured(); }
         self.sync_window_backdrop(true);
         true
     }

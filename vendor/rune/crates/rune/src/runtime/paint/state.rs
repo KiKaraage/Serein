@@ -37,6 +37,10 @@ pub(crate) struct PaintState {
     /// so Acrylic supplies the theme-aware system tint).
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     pub(super) windows_acrylic_materials: bool,
+    /// Suppresses `BlendMode::DstOut` hole punches for `NativeViewPlacement::Under` draws while
+    /// still recording them in `native_views` (CPU-boot / pre-alpha-rebind frames on Windows,
+    /// and isolated drag-preview passes). Defaults to `false`.
+    pub(super) suppress_under_punch: bool,
     /// A drawn video is playing or seeking: keep drawing frames.
     pub(super) videos_active: bool,
     /// Wall milliseconds spent opening or decoding virtual-clock media during the current frame.
@@ -49,7 +53,7 @@ pub(crate) struct PaintState {
     pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// Shutter motion-blur draws emitted for this frame's `instances`.
     pub(super) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
-    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, pub(super) layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>, pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
+    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, pub(super) layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>, pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>, pub(super) presence_blur_cohort: Vec<crate::render::BlurCohortSlot>,
     /// Open nested sticky subtrees inside an active scroll-fade-blur layer: `(sticky_node, draw_idx, inst_start, edge_mask)`.
     pub(super) open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
@@ -231,13 +235,14 @@ impl PaintState {
             wayland_blur_materials: false,
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: false,
+            suppress_under_punch: false,
             videos_active: false,
             video_decode_ms: 0.0,
             shader_clocks_active: false,
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
-            layer_scroll_fade_blurs: Vec::new(), layer_drop_shadows: Vec::new(), backdrop_filters: Vec::new(),
+            layer_scroll_fade_blurs: Vec::new(), layer_drop_shadows: Vec::new(), backdrop_filters: Vec::new(), presence_blur_cohort: Vec::new(),
             open_sfb_exempt: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
@@ -330,7 +335,7 @@ impl PaintState {
         &mut self,
         live_nodes: usize,
         live_inst: usize,
-        live_hits: (usize, usize),
+        live_hits: [usize; 5],
         live_marks: usize,
         live_sticky_frames: usize,
         idle_rest: bool,
@@ -502,6 +507,17 @@ impl PaintState {
     }
 
     #[inline]
+    pub(crate) fn suppress_under_punch(&self) -> bool {
+        self.suppress_under_punch
+    }
+
+    #[cfg(any(test, target_os = "windows"))]
+    #[inline]
+    pub(crate) fn set_suppress_under_punch(&mut self, suppress: bool) {
+        self.suppress_under_punch = suppress;
+    }
+
+    #[inline]
     pub(crate) fn set_wayland_blur_materials(&mut self, on: bool) -> bool {
         if self.wayland_blur_materials == on {
             return false;
@@ -572,6 +588,8 @@ impl PaintState {
     #[inline]
     pub(crate) fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] { &self.layer_drop_shadows }
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] { &self.backdrop_filters }
+    #[inline]
+    pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] { &self.presence_blur_cohort }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
     #[inline]

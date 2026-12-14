@@ -7,16 +7,18 @@ description = "Cross-platform clipboard, drag-and-drop payload codecs, and bound
 
 [features]
 default = ["png", "x11"]
-# Web (`wasm32`): enable Rust PNG decoding/encoding codecs (`image/png`, `png`). Off, `wasm32`
-# encodes `ClipboardImage::from_rgba` / `DragImage::from_rgba` with the stored-block PNG writer
-# and omits `image` and `png`. No effect on native targets, which always link the Rust codecs.
-png = ["rune-image/png", "dep:image", "dep:png"]
+# Rust PNG decoding/encoding codecs (`image/png`, `png`) and `arboard/image-data` on desktop.
+# Off, `ClipboardImage::from_rgba` and `DragImage::from_rgba` encode with the dependency-free
+# stored-block PNG writer while PNG decode paths and `ClipboardImage::to_rgba` are omitted.
+png = ["rune-image/png", "dep:image", "dep:png", "arboard?/image-data"]
 # Linux and the BSDs: X11 clipboard (`x11rb` and `arboard`). Off, the clipboard and primary
 # selection fallback go through Wayland (`ext_data_control_v1` / `zwlr_data_control_v1` /
 # `wl-clipboard-rs`) without linking any X library. No effect on other platforms.
 x11 = ["dep:x11rb", "dep:arboard"]
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+png = { version = "0.18", optional = true }
 rune-core = { path = "../rune-core" }
 rune-edit = { path = "../rune-edit" }
 rune-image = { path = "../rune-image" }
@@ -24,13 +26,7 @@ rustc-hash = { version = "2" }
 serde_json = { version = "1" }
 zeroize = { version = "1.8" }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
-png = { version = "0.18" }
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
-png = { version = "0.18", optional = true }
 wasm-bindgen = { version = "0.2" }
 wasm-bindgen-futures = { version = "0.4" }
 js-sys = { version = "0.3" }
@@ -52,13 +48,13 @@ objc2 = { version = "0.6" }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSValue"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-arboard = { version = "3.6", default-features = false, features = ["image-data"] }
+arboard = { version = "3.6", default-features = false }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 windows-core = { version = "0.62" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-arboard = { version = "3.6", default-features = false, features = ["wayland-data-control", "image-data"], optional = true }
+arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"], optional = true }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

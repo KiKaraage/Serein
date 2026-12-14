@@ -20,6 +20,7 @@ hunspell = [
 ]
 
 [dependencies]
+procwatch = { path = "../procwatch" }
 rune-core = { path = "../rune-core" }
 rustc-hash = { version = "2" }
 

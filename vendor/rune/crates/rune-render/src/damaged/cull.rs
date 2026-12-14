@@ -125,6 +125,19 @@ impl CullScratch {
         cull_into_slots(&mut self.runs, &mut self.spare, fallback, instances, units, rects, always)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn cull_instances_always(
+        &mut self,
+        fallback: &mut Option<std::sync::Arc<Runs>>,
+        instances: &[Instance],
+        size: (u32, u32),
+        rects: &[[i32; 4]],
+        always: &[u32],
+    ) -> Result<(std::sync::Arc<Runs>, bool), &'static str> {
+        self.sync_units(instances, size)?;
+        Ok(cull_into_slots(&mut self.runs, &mut self.spare, fallback, instances, &self.units, rects, always))
+    }
+
     fn patch_cached_units(
         &mut self,
         instances: &[Instance],
@@ -158,22 +171,56 @@ impl CullScratch {
         let next_stream_gen = pending.map(|p| p.next_stream_gen);
         if let Some(key) = self.units_key
             && key.size == size
-            && key.len == instances.len()
         {
             let skip_blocks = match (key.stream_gen, pending) {
                 (Some(cached_gen), Some(p))
                     if cached_gen != 0 && p.base_stream_gen == cached_gen =>
                 {
-                    p.verified_prefix / UNIT_BLOCK
+                    (p.verified_prefix / UNIT_BLOCK)
+                        .min(key.len / UNIT_BLOCK)
+                        .min(instances.len() / UNIT_BLOCK)
                 }
                 _ => 0,
             };
-            if self.patch_cached_units(instances, size, key.has_layers, skip_blocks) {
+            if key.len == instances.len()
+                && self.patch_cached_units(instances, size, key.has_layers, skip_blocks)
+            {
                 self.units_key = Some(UnitsCacheKey {
                     stream_gen: next_stream_gen,
                     ..key
                 });
                 return Ok(());
+            }
+            if skip_blocks > 0 {
+                match runs::rebuild_units_from_prefix(
+                    &mut self.units,
+                    &mut self.unit_blocks,
+                    instances,
+                    size,
+                    key.has_layers,
+                    skip_blocks,
+                ) {
+                    Ok(Some((kept_blocks, has_layers))) => {
+                        self.units_key = Some(UnitsCacheKey {
+                            size,
+                            len: instances.len(),
+                            has_layers,
+                            stream_gen: next_stream_gen,
+                        });
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        {
+                            self.skipped_blocks += kept_blocks as u64;
+                        }
+                        #[cfg(not(any(test, feature = "test-hooks")))]
+                        let _ = kept_blocks;
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.units_key = None;
+                        return Err(e);
+                    }
+                }
             }
         }
         self.units_key = None;

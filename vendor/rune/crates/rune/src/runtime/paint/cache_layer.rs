@@ -111,6 +111,9 @@ pub(in crate::runtime) struct NodeCache {
     pub(in crate::runtime) glyphs: usize,
     pub(in crate::runtime) commit_gen: u64,
     pub(in crate::runtime) has_screen_units: bool,
+    /// True when the last paint emitted an elision-eligible, non-surface cache unelided solely
+    /// because its raster signature was not yet resident; cleared once `RasterPass::Elide` runs.
+    pub(in crate::runtime) awaiting_elision: bool,
     /// `El::system_material` draws recorded while painting this cached layer; empty (zero heap
     /// allocation) for cached subtrees with no material elements.
     pub(in crate::runtime) materials: Vec<CachedMaterial>,
@@ -303,7 +306,7 @@ impl RuntimeCore {
                     || (n.material.is_some() && self.paint.tracks_native_materials())
                     // Never retain a raster of a secret, even when the field is unfocused.
                     || n.text().is_some_and(|t| t.redacted)
-                    || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure())
+                    || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure() || self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion) < 1.0)
                     || self.edit.text_drag.drop_caret_for(&n.path).is_some()
                     || self.edit.caret_blink.is_target_node(n.id)
                     || n.text().is_some_and(|t| t.cold.advance_in.is_some());

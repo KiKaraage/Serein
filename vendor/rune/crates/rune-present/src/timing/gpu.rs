@@ -9,19 +9,23 @@ use std::sync::Arc;
 /// Cumulative per-reason counts for GPU frames that drew whole instead of partial damage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DamageWholeReasons {
-    /// Changed area exceeded the partial-damage threshold (`"most of it changed"`).
+    /// Changed area exceeded the partial-damage threshold (`"most of it changed"`,
+    /// `"low fill rate uma area"`).
     pub most_changed: u64,
     /// Too many disjoint dirty rectangles changed (`"many changed"`).
     pub many_changed: u64,
-    /// Instance ordering or layer hazards prevented partial diffing (`"reordered"`).
+    /// Instance ordering prevented partial diffing (`"reordered"`).
     pub reordered: u64,
+    /// Non-in-place layer, backdrop blur, effect, or native surface hazard prevented partial
+    /// redraw (`"layer"`, `"backdrop blur"`, `"effect"`, `"surface"`).
+    pub layer_or_effect: u64,
     /// Surface, adapter, environment, or composition policy forced whole frames
     /// (`"surface forces whole"`, `"legacy intel dx12"`, `"dx12 warp"`, `"whole frames"`,
-    /// `"not in place"`, `"alpha"`, `"compositor"`, `"translucent clear"`, `"drag resize sync"`).
+    /// `"not in place"`, `"alpha"`, `"compositor"`, `"translucent clear"`).
     pub surface_forces_whole: u64,
-    /// Retained kept frame was behind, priming, resized, cleared, or missing (`"kept behind"`,
-    /// `"no previous frame"`, `"a new swap chain"`, `"first"`, `"size"`, `"clear"`,
-    /// `"no copy or blit"`, `"empty"`).
+    /// Retained kept frame was behind, priming, resized, cleared, or missing
+    /// (`"kept behind"`, `"new size, colour or swap chain"`, `"no previous frame"`,
+    /// `"a new swap chain"`, `"first"`, `"size"`, `"clear"`, `"no copy or blit"`, `"empty"`).
     pub kept_behind_or_init: u64,
     /// Glyph atlas reset/eviction/fill or fade-stop change forced a whole redraw (`"glyph atlas"`,
     /// `"glyph atlas reset"`, `"glyph atlas fill"`, `"fade stops"`).
@@ -30,6 +34,18 @@ pub struct DamageWholeReasons {
     pub image: u64,
     /// Retained scroll-pose fast path or arming frame (`"retained pose"`, `"retained pose arm"`).
     pub retained_pose: u64,
+    /// Unfocused window suppressed retained partial damage (`"unfocused"`).
+    pub unfocused_gate: u64,
+    /// Adaptive partial-damage gate suppressed partial damage (`"damage gate"`).
+    pub damage_gate: u64,
+    /// Apple TBDR area threshold forced a whole redraw (`"apple tbdr area"`).
+    pub tbdr_area: u64,
+    /// Apple TBDR surface-size cap forced a whole redraw (`"apple tbdr size"`).
+    pub tbdr_size: u64,
+    /// Scroll-blit partial damage fell back to whole (`"scroll"`, `"scroll blit"`).
+    pub scroll_fallback: u64,
+    /// Win32 synchronized drag-resize path always redraws whole (`"drag resize sync"`).
+    pub drag_resize: u64,
     /// Any other whole-frame fallback reason.
     pub other: u64,
 }
@@ -39,29 +55,25 @@ impl DamageWholeReasons {
     #[inline]
     pub fn record_reason(&mut self, reason: &str) {
         match reason {
-            "most of it changed" => self.most_changed = self.most_changed.saturating_add(1),
+            "most of it changed" | "low fill rate uma area" => {
+                self.most_changed = self.most_changed.saturating_add(1);
+            }
             "many changed" => self.many_changed = self.many_changed.saturating_add(1),
-            "reordered" | "layer" | "backdrop blur" | "effect" | "surface" => {
-                self.reordered = self.reordered.saturating_add(1);
+            "reordered" => self.reordered = self.reordered.saturating_add(1),
+            "layer" | "backdrop blur" | "effect" | "surface" => {
+                self.layer_or_effect = self.layer_or_effect.saturating_add(1);
             }
             "surface forces whole"
-            | "apple tbdr area"
-            | "apple tbdr size"
-            | "low fill rate uma area"
-            | "damage gate"
             | "legacy intel dx12"
             | "dx12 warp"
             | "whole frames"
             | "not in place"
             | "alpha"
             | "compositor"
-            | "translucent clear"
-            | "drag resize sync" => {
+            | "translucent clear" => {
                 self.surface_forces_whole = self.surface_forces_whole.saturating_add(1);
             }
             "new size, colour or swap chain"
-            | "scroll"
-            | "scroll blit"
             | "kept behind"
             | "no previous frame"
             | "a new swap chain"
@@ -79,6 +91,14 @@ impl DamageWholeReasons {
             "retained pose" | "retained pose arm" => {
                 self.retained_pose = self.retained_pose.saturating_add(1);
             }
+            "unfocused" => self.unfocused_gate = self.unfocused_gate.saturating_add(1),
+            "damage gate" => self.damage_gate = self.damage_gate.saturating_add(1),
+            "apple tbdr area" => self.tbdr_area = self.tbdr_area.saturating_add(1),
+            "apple tbdr size" => self.tbdr_size = self.tbdr_size.saturating_add(1),
+            "scroll" | "scroll blit" => {
+                self.scroll_fallback = self.scroll_fallback.saturating_add(1);
+            }
+            "drag resize sync" => self.drag_resize = self.drag_resize.saturating_add(1),
             _ => self.other = self.other.saturating_add(1),
         }
     }
@@ -89,11 +109,18 @@ impl DamageWholeReasons {
         self.most_changed
             .saturating_add(self.many_changed)
             .saturating_add(self.reordered)
+            .saturating_add(self.layer_or_effect)
             .saturating_add(self.surface_forces_whole)
             .saturating_add(self.kept_behind_or_init)
             .saturating_add(self.glyph_atlas)
             .saturating_add(self.image)
             .saturating_add(self.retained_pose)
+            .saturating_add(self.unfocused_gate)
+            .saturating_add(self.damage_gate)
+            .saturating_add(self.tbdr_area)
+            .saturating_add(self.tbdr_size)
+            .saturating_add(self.scroll_fallback)
+            .saturating_add(self.drag_resize)
             .saturating_add(self.other)
     }
 
@@ -103,11 +130,18 @@ impl DamageWholeReasons {
         self.most_changed >= prev.most_changed
             && self.many_changed >= prev.many_changed
             && self.reordered >= prev.reordered
+            && self.layer_or_effect >= prev.layer_or_effect
             && self.surface_forces_whole >= prev.surface_forces_whole
             && self.kept_behind_or_init >= prev.kept_behind_or_init
             && self.glyph_atlas >= prev.glyph_atlas
             && self.image >= prev.image
             && self.retained_pose >= prev.retained_pose
+            && self.unfocused_gate >= prev.unfocused_gate
+            && self.damage_gate >= prev.damage_gate
+            && self.tbdr_area >= prev.tbdr_area
+            && self.tbdr_size >= prev.tbdr_size
+            && self.scroll_fallback >= prev.scroll_fallback
+            && self.drag_resize >= prev.drag_resize
             && self.other >= prev.other
     }
 
@@ -122,11 +156,18 @@ impl DamageWholeReasons {
             most_changed: self.most_changed - baseline.most_changed,
             many_changed: self.many_changed - baseline.many_changed,
             reordered: self.reordered - baseline.reordered,
+            layer_or_effect: self.layer_or_effect - baseline.layer_or_effect,
             surface_forces_whole: self.surface_forces_whole - baseline.surface_forces_whole,
             kept_behind_or_init: self.kept_behind_or_init - baseline.kept_behind_or_init,
             glyph_atlas: self.glyph_atlas - baseline.glyph_atlas,
             image: self.image - baseline.image,
             retained_pose: self.retained_pose - baseline.retained_pose,
+            unfocused_gate: self.unfocused_gate - baseline.unfocused_gate,
+            damage_gate: self.damage_gate - baseline.damage_gate,
+            tbdr_area: self.tbdr_area - baseline.tbdr_area,
+            tbdr_size: self.tbdr_size - baseline.tbdr_size,
+            scroll_fallback: self.scroll_fallback - baseline.scroll_fallback,
+            drag_resize: self.drag_resize - baseline.drag_resize,
             other: self.other - baseline.other,
         })
     }
@@ -159,11 +200,18 @@ impl DamageFastPathSnapshot {
                 most_changed: 0,
                 many_changed: 0,
                 reordered: 0,
+                layer_or_effect: 0,
                 surface_forces_whole: 0,
                 kept_behind_or_init: 0,
                 glyph_atlas: 0,
                 image: 0,
                 retained_pose: 0,
+                unfocused_gate: 0,
+                damage_gate: 0,
+                tbdr_area: 0,
+                tbdr_size: 0,
+                scroll_fallback: 0,
+                drag_resize: 0,
                 other: 0,
             },
         }

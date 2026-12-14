@@ -50,7 +50,7 @@ fn base_fixture(
         atlas_resets: 2,
         atlas_binding_gen: 5,
         atlas_page_count: 1,
-        atlas_content_gen: 9,
+        atlas_structural_gen: 9,
         lcd_frame: false,
         text_emit_key: 0xABCD_1234,
         image_epoch: 4,
@@ -71,7 +71,7 @@ fn base_fixture(
         unsubmitted_flush: false,
         host_lost: false,
         atlas_reset_or_rebound: false,
-        atlas_gen_before: 9,
+        atlas_structural_gen_before: 9,
         atlas_resets: 2,
         atlas_binding_gen: 5,
         atlas_page_count: 1,
@@ -306,53 +306,29 @@ fn validate_clean_spans_admits_same_and_changed_length_and_fails_closed_on_misma
         }
     ));
 
-    // 4. Rejects invalid bounds: unsorted, overlapping, empty, out-of-range, span_count > 4.
-    let bad_spans: &[(u8, [UploadCleanSpan; 4])] = &[
+    // 4. Rejects invalid bounds: unsorted, overlapping, empty, out-of-range, span_count > MAX_UPLOAD_CLEAN_SPANS.
+    let make_spans = |items: &[UploadCleanSpan]| {
+        let mut arr = [UploadCleanSpan::EMPTY; MAX_UPLOAD_CLEAN_SPANS];
+        for (dst, &src) in arr.iter_mut().zip(items) {
+            *dst = src;
+        }
+        arr
+    };
+    let bad_spans: &[(u8, [UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS])] = &[
         (
-            5,
-            [
-                UploadCleanSpan::new(101, 200),
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-            ],
+            MAX_UPLOAD_CLEAN_SPANS as u8 + 1,
+            make_spans(&[UploadCleanSpan::new(101, 200)]),
         ),
-        (
-            1,
-            [
-                UploadCleanSpan::new(101, 101),
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-            ],
-        ),
-        (
-            1,
-            [
-                UploadCleanSpan::new(50, 200),
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-            ],
-        ),
+        (1, make_spans(&[UploadCleanSpan::new(101, 101)])),
+        (1, make_spans(&[UploadCleanSpan::new(50, 200)])),
         (
             2,
-            [
+            make_spans(&[
                 UploadCleanSpan::new(101, 250),
                 UploadCleanSpan::new(240, 400),
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-            ],
+            ]),
         ),
-        (
-            1,
-            [
-                UploadCleanSpan::new(101, 700),
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-                UploadCleanSpan::EMPTY,
-            ],
-        ),
+        (1, make_spans(&[UploadCleanSpan::new(101, 700)])),
     ];
     for &(cnt, sp) in bad_spans {
         let mut bad = proof;
@@ -427,4 +403,420 @@ fn validate_clean_spans_admits_same_and_changed_length_and_fails_closed_on_misma
         assert_eq!(u.prefix_stats.reject_reasons.guard_mismatch, 1);
         assert_eq!(u.prefix_stats.skipped_prefix_instances, 0);
     }
+}
+
+#[test]
+fn validate_clean_spans_admits_16_spans_and_balanced_interior_layer_descent() {
+    let dev = DeviceKey::next();
+    let mut held = make_scene(1024);
+    // Outer balanced layer wrapping [10..990] with 16 disjoint 32-instance clean spans inside it.
+    held[10].params[1] = KIND_LAYER;
+    held[990].params[1] = KIND_LAYER_END;
+    let scopes = [(10u32, 990u32)];
+
+    let mut live = held.clone();
+    live[20].fill[0] = 0.91;
+    let (mut stamp, mut env, mut proof) = base_fixture(dev, held.len());
+    stamp.nonlayered = false;
+    env.baseline_nonlayered = false;
+    proof.prefix_len = 0;
+    proof.prefix_has_layers = true;
+    proof.span_count = MAX_UPLOAD_CLEAN_SPANS as u8;
+    for k in 0..MAX_UPLOAD_CLEAN_SPANS {
+        let s = (32 + k * 56) as u32;
+        proof.clean_spans[k] = UploadCleanSpan::new(s, s + 32);
+    }
+
+    let check = |p: &UploadPrefixProof, insts: &[Instance], full: bool| {
+        validate_prefix_proof_with_mode(
+            Some(p),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            insts,
+            full,
+        )
+    };
+
+    // Admits all 16 spans strictly inside the balanced top-level layer (10..=990).
+    assert!(matches!(
+        check(&proof, &live, true),
+        PrefixDecision::Admitted {
+            prefix_len: 0,
+            suffix_len: 0,
+            span_count: 16,
+            ..
+        }
+    ));
+
+    // Rejects when `prefix_has_layers` is false for a span inside a layer scope.
+    let mut missing_flag = proof;
+    missing_flag.prefix_has_layers = false;
+    assert_eq!(
+        check(&missing_flag, &live, true),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
+
+    // Rejects when the outer opening `Kind::Layer` was removed in the live stream (unbalanced).
+    let mut unbalanced = live.clone();
+    unbalanced[10].params[1] = KIND_RECT;
+    assert_eq!(
+        check(&proof, &unbalanced, true),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
+
+    // Rejects a span straddling the closing `Kind::LayerEnd` at 990.
+    let mut straddle = proof;
+    straddle.span_count = 1;
+    straddle.clean_spans[0] = UploadCleanSpan::new(900, 1000);
+    assert_eq!(
+        check(&straddle, &live, true),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
+
+    // Rejects an interior span carrying an unclosed nested `Kind::Layer` even when its matching
+    // `Kind::LayerEnd` was removed in a later dirty gap (leaving outer depth balanced at 0).
+    let mut nested_held = held.clone();
+    nested_held[40].params[1] = KIND_LAYER;
+    nested_held[75].params[1] = KIND_LAYER_END;
+    let mut nested_live = nested_held.clone();
+    nested_live[75].params[1] = KIND_RECT; // closing marker removed in dirty gap!
+    let mut nested_proof = proof;
+    nested_proof.span_count = 1;
+    nested_proof.clean_spans[0] = UploadCleanSpan::new(32, 64);
+    assert_eq!(
+        validate_prefix_proof_with_mode(
+            Some(&nested_proof),
+            true,
+            Some((&nested_held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            &nested_live,
+            false,
+        ),
+        PrefixDecision::Rejected {
+            reason: RejectReason::LayerOrEffectActive,
+            guard_compared: 0,
+        }
+    );
+}
+
+#[test]
+fn validate_prefix_admits_atlas_page_growth_without_reset_and_rejects_shrink_or_rebind() {
+    let dev = DeviceKey::next();
+    let held = make_scene(256);
+    let mut live = held.clone();
+    live[200].fill[0] = 0.91;
+    let (stamp, env, mut proof) = base_fixture(dev, held.len());
+    proof.prefix_len = 128;
+
+    // Appending new secondary glyph atlas pages (`atlas_page_count > stamp.atlas_page_count`)
+    // with preserved generations admits cleanly in both strict and release modes.
+    let mut grown_atlas = env;
+    grown_atlas.atlas_page_count = stamp.atlas_page_count + 2;
+    assert_eq!(
+        validate_prefix_proof_with_mode(
+            Some(&proof),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &grown_atlas,
+            None,
+            &live,
+            true,
+        ),
+        PrefixDecision::Admitted {
+            prefix_len: 128,
+            suffix_len: 0,
+            clean_spans: proof.clean_spans,
+            span_count: 0,
+            guard_compared: 0,
+        }
+    );
+
+    // Real page shrink, reset, structural bump, rebind, or LCD/emit-key change still rejects.
+    for mutate in [
+        |e: &mut PrefixEnv| e.atlas_page_count = 0,
+        |e: &mut PrefixEnv| e.atlas_reset_or_rebound = true,
+        |e: &mut PrefixEnv| e.atlas_structural_gen_before += 1,
+        |e: &mut PrefixEnv| e.atlas_resets += 1,
+        |e: &mut PrefixEnv| e.atlas_binding_gen += 1,
+        |e: &mut PrefixEnv| e.lcd_frame = true,
+    ] {
+        let mut bad = grown_atlas;
+        mutate(&mut bad);
+        assert_eq!(
+            validate_prefix_proof_with_mode(
+                Some(&proof),
+                true,
+                Some((&held, Some(7))),
+                Some(&stamp),
+                &bad,
+                None,
+                &live,
+                true,
+            ),
+            PrefixDecision::Rejected {
+                reason: RejectReason::AtlasEpochChanged,
+                guard_compared: 0,
+            }
+        );
+    }
+}
+
+#[test]
+fn validate_prefix_admits_depth_zero_spans_disjoint_from_custom_draws_and_effectful_scopes() {
+    use super::super::super::block_hash::{DiffOutcome, classify_shadow_span_counted};
+    use super::super::{
+        PrefixExclusionRanges, PrefixScopeContext, validate_prefix_proof_with_mode_and_context,
+    };
+
+    let dev = DeviceKey::next();
+    let mut held = make_scene(640);
+    // Two effectful/custom top-level layer scopes: 16..=48 (with Effect) and 540..=580 (with BackdropBlur).
+    held[16].params[1] = KIND_LAYER;
+    held[30].params[1] = KIND_EFFECT;
+    held[48].params[1] = KIND_LAYER_END;
+    held[540].params[1] = KIND_LAYER;
+    held[560].params[1] = KIND_BACKDROP_BLUR;
+    held[580].params[1] = KIND_LAYER_END;
+    let scopes = [(16u32, 48u32), (540u32, 580u32)];
+
+    let mut live = held.clone();
+    live[24].fill[0] = 0.85; // modified inside top scope 16..=48
+    live[555].fill[1] = 0.75; // modified inside bottom scope 540..=580
+
+    let (mut stamp, mut env, mut proof) = base_fixture(dev, held.len());
+    stamp.nonlayered = false;
+    stamp.has_effect_or_backdrop = true;
+    env.baseline_nonlayered = false;
+    env.baseline_has_effect_or_backdrop = true;
+    // Hull spans 16..581 (would blanket-reject interior span 100..500 without exact ranges).
+    env.first_custom_layer_draw = 16;
+    env.last_custom_layer_draw_end = 581;
+    proof.prefix_len = 12;
+    proof.suffix_len = 40; // [600..640)
+    proof.clean_spans[0] = UploadCleanSpan::new(100, 500);
+    proof.span_count = 1;
+    proof.prefix_has_layers = false;
+
+    let mut custom_ex = PrefixExclusionRanges::EMPTY;
+    custom_ex.push(540, 581);
+    custom_ex.push(16, 49);
+    custom_ex.finalize();
+    let mut fx_ex = PrefixExclusionRanges::EMPTY;
+    fx_ex.push(16, 49);
+    fx_ex.push(540, 581);
+    fx_ex.finalize();
+    let ctx = PrefixScopeContext {
+        custom_ranges: custom_ex.as_exact_slice(),
+        effect_ranges: fx_ex.as_exact_slice(),
+        baseline_layer_free: false,
+    };
+
+    // 1. Admits all three depth-0 clean ranges strictly outside both custom/effectful scopes.
+    assert_eq!(
+        validate_prefix_proof_with_mode_and_context(
+            Some(&proof),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            Some(&ctx),
+            &live,
+            false,
+        ),
+        PrefixDecision::Admitted {
+            prefix_len: 12,
+            suffix_len: 40,
+            clean_spans: proof.clean_spans,
+            span_count: 1,
+            guard_compared: 9,
+        }
+    );
+    assert!(matches!(
+        validate_prefix_proof_with_mode_and_context(
+            Some(&proof),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            Some(&ctx),
+            &live,
+            true,
+        ),
+        PrefixDecision::Admitted {
+            prefix_len: 12,
+            suffix_len: 40,
+            span_count: 1,
+            guard_compared: 0,
+            ..
+        }
+    ));
+
+    // 2. Rejects any clean span overlapping either custom draw or effectful scope.
+    let mut overlap = proof;
+    overlap.clean_spans[0] = UploadCleanSpan::new(40, 500);
+    assert_eq!(
+        validate_prefix_proof_with_mode_and_context(
+            Some(&overlap),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            Some(&ctx),
+            &live,
+            true,
+        ),
+        PrefixDecision::Rejected {
+            reason: RejectReason::SurfaceOrEnvChanged,
+            guard_compared: 0,
+        }
+    );
+
+    // 3. Release 3-point sentinel still fails closed on drift inside the admitted depth-0 span.
+    let mut drifted = live.clone();
+    drifted[300].fill[2] = 0.99;
+    assert!(matches!(
+        validate_prefix_proof_with_mode_and_context(
+            Some(&proof),
+            true,
+            Some((&held, Some(7))),
+            Some(&stamp),
+            &env,
+            Some(&scopes),
+            Some(&ctx),
+            &drifted,
+            false,
+        ),
+        PrefixDecision::Rejected {
+            reason: RejectReason::GuardMismatch,
+            ..
+        }
+    ));
+
+    // 4. `classify_shadow_span_counted` skips 128 B `same()` comparisons when occlusion is
+    //    already invalidated and `scopes` is empty, while still detecting layer records and early-exiting.
+    let a = make_scene(64);
+    let mut b = a.clone();
+    b[20].rect[0] += 4.0;
+    let mut out = DiffOutcome {
+        invalidate_occlusion: true,
+        ..DiffOutcome::default()
+    };
+    let mut compared = 0u64;
+    let scan = classify_shadow_span_counted(&a, &b, 0..64, &[], &mut out, &mut compared);
+    assert_eq!(
+        compared, 0,
+        "empty scopes + invalidated occlusion must skip 128 B same() compares"
+    );
+    assert!(!out.rebatch && !out.layer_structure_changed && !out.layers_touched);
+    assert_eq!(
+        scan,
+        super::super::super::image_fast::SpanImageScan::ProvenNone
+    );
+
+    // Introducing a Layer record in empty-scopes span still triggers `layers_touched` & early exit.
+    let mut c = a.clone();
+    c[10].params[1] = KIND_LAYER;
+    let mut out2 = DiffOutcome {
+        invalidate_occlusion: true,
+        ..DiffOutcome::default()
+    };
+    let mut cmp2 = 0u64;
+    let scan2 = classify_shadow_span_counted(&a, &c, 0..64, &[], &mut out2, &mut cmp2);
+    assert_eq!(cmp2, 1, "only the Layer slot should run same()");
+    assert!(out2.rebatch && out2.layer_structure_changed && out2.layers_touched);
+    assert_eq!(
+        scan2,
+        super::super::super::image_fast::SpanImageScan::Prefix {
+            scanned: 11,
+            bounds: None,
+        }
+    );
+}
+
+#[test]
+fn single_pass_batch_tables_tail_matches_full_rebuild_and_incremental_resume() {
+    use super::super::super::surfaces::{batch_tables, batch_tables_from};
+    use crate::{KIND_GLYPH, KIND_IMAGE, LayerSpec};
+
+    let mut mixed = make_scene(96);
+    mixed[5] = Instance {
+        params: [1.0, KIND_IMAGE, 0.0, 0.0],
+        ..rect_inst(10.0, 0.0, 0.2)
+    };
+    mixed[20] = Instance {
+        params: [0.0, KIND_GLYPH, 2.0, 1.0],
+        ..rect_inst(20.0, 0.0, 0.2)
+    };
+    mixed[40] = Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec::default());
+    mixed[45] = Instance {
+        params: [0.0, KIND_EFFECT, 0.0, 1.0],
+        ..rect_inst(30.0, 0.0, 0.2)
+    };
+    mixed[50] = Instance::end_layer();
+
+    let (mut kinds_full, mut batches_full, mut fx_full, mut fl_full) =
+        (Vec::new(), Vec::new(), Vec::new(), None);
+    batch_tables(
+        &mut kinds_full,
+        &mut batches_full,
+        &mut fx_full,
+        &mut fl_full,
+        &mixed,
+    );
+    assert_eq!(kinds_full.len(), mixed.len());
+    assert_eq!(fl_full, Some(40));
+    assert_eq!(fx_full.len(), 1);
+    assert_eq!(fx_full[0].0, 45);
+
+    let (mut kinds_inc, mut batches_inc, mut fx_inc, mut fl_inc) = (
+        kinds_full.clone(),
+        batches_full.clone(),
+        fx_full.clone(),
+        fl_full,
+    );
+    mixed[45].fill[0] = 0.5;
+    mixed[60] = Instance {
+        params: [2.0, KIND_IMAGE, 0.0, 0.0],
+        ..rect_inst(40.0, 0.0, 0.2)
+    };
+    assert!(batch_tables_from(
+        &mut kinds_inc,
+        &mut batches_inc,
+        &mut fx_inc,
+        &mut fl_inc,
+        45,
+        mixed.len(),
+        &mixed,
+    ));
+    batch_tables(
+        &mut kinds_full,
+        &mut batches_full,
+        &mut fx_full,
+        &mut fl_full,
+        &mixed,
+    );
+    assert_eq!(kinds_inc, kinds_full);
+    assert_eq!(batches_inc, batches_full);
+    assert_eq!(fl_inc, fl_full);
+    assert_eq!(fx_inc.len(), fx_full.len());
+    assert_eq!(fx_inc[0].0, fx_full[0].0);
+    assert!(same(&[fx_inc[0].1], &[fx_full[0].1]));
 }

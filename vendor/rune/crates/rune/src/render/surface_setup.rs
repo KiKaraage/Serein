@@ -122,6 +122,10 @@ impl Gpu {
     /// cached wgpu `wgpu::Instance`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn fallback_from_native_metal(reason: &str) -> wgpu::Instance {
+        #[cfg(test)]
+        if super::shader_check::refuse_classic() {
+            return Self::wgpu_instance();
+        }
         crate::gpu::backend::mark_metal_unavailable(reason);
         Self::wgpu_instance()
     }
@@ -155,14 +159,24 @@ impl Gpu {
     fn instance_fallback(
         instance: &wgpu::Instance,
     ) -> impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback> + use<> {
+        Self::instance_fallback_with_policy(instance, true)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn instance_fallback_with_policy(
+        instance: &wgpu::Instance,
+        allow_software_gl: bool,
+    ) -> impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback> + use<> {
         let can_switch = crate::gpu::backend::native_instance(instance);
         let can_widen = Self::is_direct_driver_instance(instance);
         #[cfg(target_os = "linux")]
         let can_switch_gl = !can_widen && crate::gpu::backend::linux_lazy_gl_enabled() && Self::is_cached_vulkan_instance(instance);
+        #[cfg(not(target_os = "linux"))]
+        let _ = allow_software_gl;
         move |kind, allow_widen, reason| {
             let next = Self::next_instance_fallback(can_switch, can_widen && allow_widen, kind, reason);
             #[cfg(target_os = "linux")]
-            return next.or_else(|| Self::linux_gl_instance_fallback(can_switch_gl, allow_widen, kind));
+            return next.or_else(|| Self::linux_gl_instance_fallback(can_switch_gl, allow_widen, allow_software_gl, kind));
             #[cfg(not(target_os = "linux"))]
             next
         }
@@ -197,6 +211,20 @@ impl Gpu {
         make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
         setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        Self::for_surface_setup_with_latch_policy(latch, wanted, translucent, true, make_surface, setup)
+    }
+
+    /// Like [`Self::for_surface_setup_with_latch`], also gating Linux lazy software-GL rescue on
+    /// `allow_software_gl`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn for_surface_setup_with_latch_policy<'w, T>(
+        latch: Option<&std::sync::Arc<super::loss_latch::GpuLossLatch>>,
+        wanted: wgpu::Features,
+        translucent: bool,
+        allow_software_gl: bool,
+        make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
+        setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
         if let Some(latch) = latch && latch.is_failed() {
             return Err(SurfaceSetupError::device_lost(
                 latch.reason().unwrap_or_else(|| "the GPU device was lost".into()),
@@ -209,7 +237,15 @@ impl Gpu {
                 latch.reason().unwrap_or_else(|| "the warmed GPU device was lost".into()),
             ));
         }
-        Self::for_surface_setup_from_policy(early, latch.is_none(), wanted, translucent, make_surface, setup)
+        Self::for_surface_setup_from_policy(
+            early,
+            latch.is_none(),
+            wanted,
+            translucent,
+            allow_software_gl,
+            make_surface,
+            setup,
+        )
     }
 
     /// Like [`Self::for_surface_setup`], on a caller-supplied `wgpu::Instance` (such as
@@ -230,7 +266,7 @@ impl Gpu {
             kind: crate::gpu::fallback::Failure::SurfaceCreate,
             message,
         })?;
-        Self::finish_surface_setup_on(instance, initial_surface, true, false, wanted, translucent, make_surface, setup)
+        Self::finish_surface_setup_on(instance, initial_surface, true, false, wanted, translucent, true, make_surface, setup)
     }
 
     /// Picks a headless GPU and runs `setup` (typically building a `Renderer`), walking remaining
@@ -239,16 +275,30 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_headless_setup<T>(
         wanted: wgpu::Features,
+        setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, T), SurfaceSetupError> {
+        Self::for_headless_setup_with_policy(wanted, true, setup)
+    }
+
+    /// Like [`Self::for_headless_setup`], gating Linux lazy software-GL rescue on
+    /// `allow_software_gl` so callers with a `CpuPainter` fallback reject software GL under
+    /// automatic selection while preserving hardware Vulkan, hardware GL, `lavapipe`, and WARP.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn for_headless_setup_with_policy<T>(
+        wanted: wgpu::Features,
+        allow_software_gl: bool,
         mut setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, T), SurfaceSetupError> {
         let instance = Self::instance_for(wanted);
-        let fallback = Self::instance_fallback(&instance);
-        let (gpu, (), value) = Self::try_setup_on_with_fallback(
+        let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);
+        let (gpu, (), value) = Self::try_setup_on_with_fallback_inner(
             instance,
             (),
             None,
+            false,
             wanted,
             false,
+            allow_software_gl,
             |_| Ok(()),
             fallback,
             |_| None,
@@ -266,7 +316,52 @@ impl Gpu {
         make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
         setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
-        Self::for_surface_setup_software_on(Self::instance_for(wanted), wanted, make_surface, setup)
+        let instance = Self::instance_for(wanted);
+        #[cfg(target_os = "linux")]
+        {
+            use crate::gpu::fallback::{Failure, Policy};
+            let mut make_surface = make_surface;
+            let mut setup = setup;
+            let is_direct = Self::is_direct_driver_instance(&instance);
+            let mut can_switch_gl = crate::gpu::backend::linux_lazy_gl_enabled()
+                && Self::is_cached_vulkan_instance(&instance);
+            let mut first_err = match Self::for_surface_setup_software_on(
+                instance,
+                wanted,
+                &mut make_surface,
+                &mut setup,
+            ) {
+                Ok(ok) => return Ok(ok),
+                Err(err) => err,
+            };
+            let retryable = |kind| {
+                matches!(
+                    kind,
+                    Failure::SurfaceCreate | Failure::DeviceCreate | Failure::SurfaceUnsupported
+                )
+            };
+            if is_direct && Self::env_fallback_policy() == Policy::Automatic && retryable(first_err.kind) {
+                let unlimited = Self::widen_to_unlimited_instance(&first_err.message);
+                can_switch_gl = crate::gpu::backend::linux_lazy_gl_enabled()
+                    && Self::is_cached_vulkan_instance(&unlimited);
+                match Self::for_surface_setup_software_on(
+                    unlimited,
+                    wanted,
+                    &mut make_surface,
+                    &mut setup,
+                ) {
+                    Ok(ok) => return Ok(ok),
+                    Err(err) => first_err = err,
+                }
+            }
+            if can_switch_gl && retryable(first_err.kind) {
+                let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
+                return Self::for_surface_setup_software_on(gl, wanted, make_surface, setup);
+            }
+            Err(first_err)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::for_surface_setup_software_on(instance, wanted, make_surface, setup)
     }
 
     /// Like [`Self::for_surface_setup_software`], on a caller-supplied `wgpu::Instance` (such as
@@ -342,6 +437,15 @@ impl Gpu {
             kind: rune_gpu::fallback::Failure::DeviceCreate,
             message: "synchronous GPU initialization is unsupported on web; use App::run".into(),
         })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn for_headless_setup_with_policy<T>(
+        wanted: wgpu::Features,
+        _allow_software_gl: bool,
+        setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, T), SurfaceSetupError> {
+        Self::for_headless_setup(wanted, setup)
     }
 }
 

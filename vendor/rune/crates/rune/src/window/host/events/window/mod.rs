@@ -12,6 +12,9 @@ pub(in crate::window) use keys::window_key_fallback;
 #[cfg(test)]
 pub(in crate::window) use keys::{is_windows_close_chord, resolve_window_key_fallback};
 #[cfg(test)]
+#[path = "geometry_tests.rs"]
+mod geometry_tests;
+#[cfg(test)]
 #[path = "ime_tests.rs"]
 mod ime_tests;
 mod pointer;
@@ -32,18 +35,20 @@ impl Host {
         if self.win.as_ref().is_none_or(|w| w.window.id() != id) {
             return;
         }
+        if matches!(event, WindowEvent::Destroyed) {
+            #[cfg(all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            ))]
+            self.cancel_wayland_flash();
+            self.destroyed(event_loop);
+            return;
+        }
         // A window replaying `--window-script` takes its pointer from the script alone.
         if self.drops_window_script_event(&event) {
             return;
-        }
-        #[cfg(all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        ))]
-        if matches!(event, WindowEvent::Destroyed) {
-            self.cancel_wayland_flash();
         }
         if self.poll_gpu_loss() {
             match crate::window::host::gpu_loss::classify_latched_window_event(&event) {

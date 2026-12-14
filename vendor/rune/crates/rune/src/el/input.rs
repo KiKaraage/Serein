@@ -6,7 +6,70 @@ use crate::el::layout::el_cold_setters;
 mod types;
 
 pub(crate) use types::InputModelFlags;
-pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, TextGeometryLine};
+pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine};
+
+/// Which macOS Option key acts as Alt while an [`El::ime_cursor`](crate::El::ime_cursor) caret
+/// holds the input method ([`El::ime_option_as_alt_mode`](crate::El::ime_option_as_alt_mode)).
+///
+/// Mirrors winit's macOS `OptionAsAlt` (`None`, `OnlyLeft`, `OnlyRight`, `Both`). Ignored off
+/// macOS.
+///
+/// ```
+/// use rune::{OptionAsAlt, el};
+///
+/// let caret = el().ime_cursor().ime_option_as_alt_mode(OptionAsAlt::Left);
+/// # let _ = caret;
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OptionAsAlt {
+    /// Neither Option key acts as Alt: both compose the keyboard layout's characters and reach
+    /// the input method as usual (the default).
+    #[default]
+    None,
+    /// Only the left Option key acts as Alt; the right Option key keeps composing the layout's
+    /// characters (such as `[` or `@` on a German keyboard).
+    Left,
+    /// Only the right Option key acts as Alt; the left Option key keeps composing the layout's
+    /// characters.
+    Right,
+    /// Both Option keys act as Alt (same as `El::ime_option_as_alt(true)`).
+    Both,
+}
+
+impl From<bool> for OptionAsAlt {
+    #[inline]
+    fn from(on: bool) -> Self {
+        if on { Self::Both } else { Self::None }
+    }
+}
+
+/// Content purpose hint published to the platform input method while an
+/// [`El::ime_cursor`](crate::El::ime_cursor) caret holds the input method
+/// ([`El::ime_purpose`](crate::El::ime_purpose)).
+///
+/// Mirrors winit's `ImePurpose` (`Normal`, `Password`, `Terminal`). Used on Wayland
+/// (`zwp_text_input_v3.set_content_type`), where compositors and virtual keyboards adapt
+/// their input behaviour to the surface (for example, KDE Plasma Keyboard skips its
+/// hold-key accent popup for `Terminal` so key repeat works while IME composition stays
+/// available). Ignored on platforms where winit does not expose IME purpose.
+///
+/// ```
+/// use rune::{ImePurpose, el};
+///
+/// let caret = el().ime_cursor().ime_purpose(ImePurpose::Terminal);
+/// # let _ = caret;
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ImePurpose {
+    /// Ordinary text input (the default).
+    #[default]
+    Normal,
+    /// Password or secret input.
+    Password,
+    /// Terminal input.
+    Terminal,
+}
 
 /// A text field showing `edit`; route edits back with `.on_edit(|s| &mut s.field)`.
 ///
@@ -109,6 +172,8 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         reveal_caret_on_focus: false,
         select_all_on_focus: false,
         drag_selection: true,
+        accepts_text_drop: true,
+        multi_caret_click: MultiCaretClick::Off,
         read_only: false,
         local_only: false,
         selection_style: None,
@@ -230,6 +295,21 @@ impl El {
         /// editable text field, or out to another application. On by default (`true`); secure
         /// fields never drag selected text, and read-only fields only copy/drag out.
         [input(i)] drag_selection(on: bool) => i.drag_selection = on;
+        /// Whether dropping plain text from another editable field or external application inserts
+        /// it at the drop caret in this field. On by default (`true`) for editable fields; read-only
+        /// and disabled fields never accept text drops. An explicit [`El::on_drop_text`] handler
+        /// takes precedence for external text drops, whereas internal selection drags resolve an
+        /// accepting editable field first and fall back to [`El::on_drop_text`] when disabled. Pair
+        /// with [`.drag_selection(false)`](El::drag_selection) to disable all built-in text
+        /// drag-and-drop on a text field.
+        [input(i)] accepts_text_drop(on: bool) => i.accepts_text_drop = on;
+        /// Configure modifier+click additive multi-caret placement and dragging on this
+        /// [`text_input`]. Accepts a [`MultiCaretClick`] mode or `bool` (`true` ->
+        /// [`MultiCaretClick::Primary`], `false` -> [`MultiCaretClick::Off`]).
+        ///
+        /// Defaults to [`MultiCaretClick::Off`]. Always suppressed on [`El::secure`] fields, touch
+        /// taps, and active IME composition.
+        [input(i)] multi_caret_click(mode: impl Into<MultiCaretClick>) => i.multi_caret_click = mode.into();
         /// Called after a focused field's text changes, with the updated model available.
         /// Use [`TextEdit::amend_text`](crate::TextEdit::amend_text) here to shape or filter the
         /// edited text while keeping the field's undo history, active IME composition, and caret.

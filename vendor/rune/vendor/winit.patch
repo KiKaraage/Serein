@@ -3890,7 +3890,7 @@ index 691e40a..6ea55cc 100644
 +    }
 +}
 diff --git a/src/platform_impl/linux/x11/event_processor.rs b/src/platform_impl/linux/x11/event_processor.rs
-index 79f5c11..976d230 100644
+index 79f5c114f0..e9fb541ea7 100644
 --- a/src/platform_impl/linux/x11/event_processor.rs
 +++ b/src/platform_impl/linux/x11/event_processor.rs
 @@ -1,5 +1,5 @@
@@ -3930,13 +3930,13 @@ index 79f5c11..976d230 100644
 +    fn ime_generation(&self, window: XWindow) -> u64 {
 +        self.ime_generations.get(&window).copied().unwrap_or(0)
 +    }
- 
--        let window_target = Self::window_target_mut(&mut self.target);
++
 +    fn bump_ime_generation(&mut self, window: XWindow) {
 +        let generation = self.ime_generations.entry(window).or_insert(0);
 +        *generation = generation.wrapping_add(1);
 +    }
-+
+ 
+-        let window_target = Self::window_target_mut(&mut self.target);
 +    fn collect_ime_events(&mut self) {
 +        while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
 +            let generation = self.ime_generation(window);
@@ -4169,7 +4169,25 @@ index 79f5c11..976d230 100644
          if resized {
              callback(&self.target, Event::WindowEvent {
                  window_id,
-@@ -821,7 +946,7 @@ impl EventProcessor {
+@@ -815,13 +940,24 @@ impl EventProcessor {
+         // The purpose of it is to deliver initial focused state of the newly created
+         // window, given that we can't rely on `CreateNotify`, due to it being not
+         // sent.
+-        let focus = self.with_window(window, |window| window.has_focus()).unwrap_or_default();
++        let focus = if let Some(window) = self.with_window(window, Arc::clone) {
++            let (has_focus, pending_focus) = {
++                let mut shared_state = window.shared_state_lock();
++                (shared_state.has_focus, std::mem::take(&mut shared_state.pending_focus))
++            };
++            if pending_focus {
++                window.request_x11_focus();
++            }
++            has_focus
++        } else {
++            false
++        };
+         let event = Event::WindowEvent { window_id, event: WindowEvent::Focused(focus) };
+ 
          callback(&self.target, event);
      }
  
@@ -4178,7 +4196,7 @@ index 79f5c11..976d230 100644
      where
          F: FnMut(&RootAEL, Event<T>),
      {
-@@ -829,6 +954,8 @@ impl EventProcessor {
+@@ -829,6 +965,8 @@ impl EventProcessor {
  
          let window = xev.window as xproto::Window;
          let window_id = mkwid(window);
@@ -4187,7 +4205,7 @@ index 79f5c11..976d230 100644
  
          // In the event that the window's been destroyed without being dropped first, we
          // cleanup again here.
-@@ -857,6 +984,18 @@ impl EventProcessor {
+@@ -857,6 +995,18 @@ impl EventProcessor {
              || atom == atoms[_XSETTINGS_SETTINGS]
          {
              self.process_dpi_change(&mut callback);
@@ -4206,7 +4224,7 @@ index 79f5c11..976d230 100644
          }
      }
  
-@@ -966,7 +1105,8 @@ impl EventProcessor {
+@@ -966,7 +1116,8 @@ impl EventProcessor {
              self.update_mods_from_core_event(window_id, xev.state as u16, &mut callback);
          }
  
@@ -4216,7 +4234,7 @@ index 79f5c11..976d230 100644
              // Don't alter the modifiers state from replaying.
              if replay {
                  self.send_synthic_modifier_from_core(window_id, xev.state as u16, &mut callback);
-@@ -992,7 +1132,7 @@ impl EventProcessor {
+@@ -992,7 +1143,7 @@ impl EventProcessor {
          let wt = Self::window_target(&self.target);
  
          if let Some(ic) =
@@ -4225,7 +4243,7 @@ index 79f5c11..976d230 100644
          {
              let written = wt.xconn.lookup_utf8(ic, xev);
              if !written.is_empty() {
-@@ -1005,7 +1145,7 @@ impl EventProcessor {
+@@ -1005,7 +1156,7 @@ impl EventProcessor {
                  let event =
                      Event::WindowEvent { window_id, event: WindowEvent::Ime(Ime::Commit(written)) };
  
@@ -4234,7 +4252,18 @@ index 79f5c11..976d230 100644
                  callback(&self.target, event);
              }
          }
-@@ -1310,24 +1450,27 @@ impl EventProcessor {
+@@ -1257,6 +1408,10 @@ impl EventProcessor {
+         // Set the timestamp.
+         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
+ 
++        if ignores_xinput2_focus(xev.mode, xev.detail) {
++            return;
++        }
++
+         if let Some(ime) = wt.ime.as_ref() {
+             ime.borrow_mut().focus(xev.event).expect("Failed to focus input context");
+         }
+@@ -1310,24 +1465,31 @@ impl EventProcessor {
      where
          F: FnMut(&RootAEL, Event<T>),
      {
@@ -4244,6 +4273,10 @@ index 79f5c11..976d230 100644
          // Set the timestamp.
 -        wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 +        Self::window_target(&self.target).xconn.set_timestamp(xev.time as xproto::Timestamp);
++
++        if ignores_xinput2_focus(xev.mode, xev.detail) {
++            return;
++        }
  
          if !self.window_exists(window) {
              return;
@@ -4266,6 +4299,35 @@ index 79f5c11..976d230 100644
  
              // Clear the modifiers when unfocusing the window.
              if let Some(xkb_state) = self.xkb_context.state_mut() {
+@@ -1881,3 +2043,28 @@ fn is_first_touch(first: &mut Option<u64>, num: &mut u32, id: u64, phase: TouchP
+ 
+     *first == Some(id)
+ }
++
++pub(super) const fn ignores_xinput2_focus(mode: i32, detail: i32) -> bool {
++    matches!(mode, xinput2::XINotifyGrab | xinput2::XINotifyUngrab)
++        || detail == xinput2::XINotifyPointer
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn xinput2_focus_filter_ignores_grab_ungrab_and_pointer_but_keeps_normal_and_while_grabbed() {
++        assert!(ignores_xinput2_focus(xinput2::XINotifyGrab, xinput2::XINotifyAncestor));
++        assert!(ignores_xinput2_focus(xinput2::XINotifyUngrab, xinput2::XINotifyNonlinear));
++        assert!(ignores_xinput2_focus(xinput2::XINotifyNormal, xinput2::XINotifyPointer));
++        assert!(ignores_xinput2_focus(xinput2::XINotifyWhileGrabbed, xinput2::XINotifyPointer));
++
++        assert!(!ignores_xinput2_focus(xinput2::XINotifyNormal, xinput2::XINotifyAncestor));
++        assert!(!ignores_xinput2_focus(xinput2::XINotifyNormal, xinput2::XINotifyNonlinear));
++        assert!(!ignores_xinput2_focus(xinput2::XINotifyNormal, xinput2::XINotifyVirtual));
++        assert!(!ignores_xinput2_focus(xinput2::XINotifyNormal, xinput2::XINotifyInferior));
++        assert!(!ignores_xinput2_focus(xinput2::XINotifyWhileGrabbed, xinput2::XINotifyAncestor));
++        assert!(!ignores_xinput2_focus(xinput2::XINotifyWhileGrabbed, xinput2::XINotifyNonlinear));
++    }
++}
 diff --git a/src/platform_impl/linux/x11/ime/callbacks.rs b/src/platform_impl/linux/x11/ime/callbacks.rs
 index fa0fa5c..f806f95 100644
 --- a/src/platform_impl/linux/x11/ime/callbacks.rs
@@ -4668,7 +4730,7 @@ index f29b314..d7f4522 100644
              c.ignore_error();
          }
 diff --git a/src/platform_impl/linux/x11/window.rs b/src/platform_impl/linux/x11/window.rs
-index 7e15d5f..a4b6b98 100644
+index 7e15d5f242..91805e1704 100644
 --- a/src/platform_impl/linux/x11/window.rs
 +++ b/src/platform_impl/linux/x11/window.rs
 @@ -2,6 +2,7 @@ use std::ffi::CString;
@@ -4687,7 +4749,12 @@ index 7e15d5f..a4b6b98 100644
  use x11rb::protocol::xproto::{self, ClipOrdering, ConnectionExt as _, Rectangle};
  use x11rb::protocol::{randr, xinput};
  
-@@ -65,6 +67,25 @@ pub struct SharedState {
+@@ -61,10 +63,30 @@ pub struct SharedState {
+     pub base_size: Option<Size>,
+     pub visibility: Visibility,
+     pub has_focus: bool,
++    pub pending_focus: bool,
+     // Use `Option` to not apply hittest logic when it was never requested.
      pub cursor_hittest: Option<bool>,
  }
  
@@ -4713,7 +4780,15 @@ index 7e15d5f..a4b6b98 100644
  #[derive(Copy, Clone, Debug, Eq, PartialEq)]
  pub enum Visibility {
      No,
-@@ -124,6 +145,8 @@ pub struct UnownedWindow {
+@@ -100,6 +122,7 @@ impl SharedState {
+             resize_increments: None,
+             base_size: None,
+             has_focus: false,
++            pending_focus: window_attributes.visible && window_attributes.active,
+             cursor_hittest: None,
+         })
+     }
+@@ -124,6 +147,8 @@ pub struct UnownedWindow {
      pub shared_state: Mutex<SharedState>,
      redraw_sender: WakeSender<WindowId>,
      activation_sender: WakeSender<super::ActivationToken>,
@@ -4722,7 +4797,7 @@ index 7e15d5f..a4b6b98 100644
  }
  
  macro_rules! leap {
-@@ -351,6 +374,8 @@ impl UnownedWindow {
+@@ -351,6 +376,8 @@ impl UnownedWindow {
              shared_state: SharedState::new(guessed_monitor, &window_attrs),
              redraw_sender: event_loop.redraw_sender.clone(),
              activation_sender: event_loop.activation_sender.clone(),
@@ -4731,7 +4806,7 @@ index 7e15d5f..a4b6b98 100644
          };
  
          // Title must be set before mapping. Some tiling window managers (i.e. i3) use the window
-@@ -474,18 +499,71 @@ impl UnownedWindow {
+@@ -474,18 +501,71 @@ impl UnownedWindow {
                  leap!(window.set_icon_inner(icon.inner)).ignore_error();
              }
  
@@ -4809,7 +4884,7 @@ index 7e15d5f..a4b6b98 100644
              );
              leap!(result).ignore_error();
  
-@@ -826,6 +904,110 @@ impl UnownedWindow {
+@@ -826,6 +906,110 @@ impl UnownedWindow {
          }
      }
  
@@ -4920,6 +4995,134 @@ index 7e15d5f..a4b6b98 100644
      // Called by EventProcessor when a VisibilityNotify event is received
      pub(crate) fn visibility_notify(&self) {
          let mut shared_state = self.shared_state_lock();
+@@ -836,14 +1020,25 @@ impl UnownedWindow {
+                 .xcb_connection()
+                 .unmap_window(self.xwindow)
+                 .expect_then_ignore_error("Failed to unmap window"),
+-            Visibility::Yes => (),
++            Visibility::Yes => {
++                let pending_focus = std::mem::take(&mut shared_state.pending_focus);
++                drop(shared_state);
++                if pending_focus {
++                    self.request_x11_focus();
++                }
++            },
+             Visibility::YesWait => {
+                 shared_state.visibility = Visibility::Yes;
++                let fullscreen = shared_state.desired_fullscreen.take();
++                let pending_focus = std::mem::take(&mut shared_state.pending_focus);
++                drop(shared_state);
+ 
+-                if let Some(fullscreen) = shared_state.desired_fullscreen.take() {
+-                    drop(shared_state);
++                if let Some(fullscreen) = fullscreen {
+                     self.set_fullscreen(fullscreen);
+                 }
++                if pending_focus {
++                    self.request_x11_focus();
++                }
+             },
+         }
+     }
+@@ -1151,6 +1346,7 @@ impl UnownedWindow {
+                 .expect_then_ignore_error("Failed to call `xcb_unmap_window`");
+             self.xconn.flush_requests().expect("Failed to call XUnmapWindow");
+             shared_state.visibility = Visibility::No;
++            shared_state.pending_focus = false;
+         }
+     }
+ 
+@@ -1753,24 +1949,9 @@ impl UnownedWindow {
+     #[inline]
+     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {}
+ 
+-    #[inline]
+-    pub fn focus_window(&self) {
++    pub(crate) fn request_x11_focus(&self) {
+         let atoms = self.xconn.atoms();
+-        let state_atom = atoms[WM_STATE];
+-        let state_type_atom = atoms[CARD32];
+-        let is_minimized = if let Ok(state) =
+-            self.xconn.get_property::<u32>(self.xwindow, state_atom, state_type_atom)
+-        {
+-            state.contains(&super::ICONIC_STATE)
+-        } else {
+-            false
+-        };
+-        let is_visible = match self.shared_state_lock().visibility {
+-            Visibility::Yes => true,
+-            Visibility::YesWait | Visibility::No => false,
+-        };
+-
+-        if is_visible && !is_minimized {
++        if util::hint_is_supported(atoms[_NET_ACTIVE_WINDOW]) {
+             self.xconn
+                 .send_client_msg(
+                     self.xwindow,
+@@ -1783,12 +1964,58 @@ impl UnownedWindow {
+                     [1, x11rb::CURRENT_TIME, 0, 0, 0],
+                 )
+                 .expect_then_ignore_error("Failed to send client message");
+-            if let Err(e) = self.xconn.flush_requests() {
+-                tracing::error!(
+-                    "`flush` returned an error when focusing the window. Error was: {}",
+-                    e
+-                );
++        } else {
++            self.xconn
++                .xcb_connection()
++                .set_input_focus(
++                    xproto::InputFocus::POINTER_ROOT,
++                    self.xwindow,
++                    x11rb::CURRENT_TIME,
++                )
++                .expect_then_ignore_error("Failed to set input focus");
++        }
++        if let Err(e) = self.xconn.flush_requests() {
++            tracing::error!(
++                "`flush` returned an error when focusing the window. Error was: {}",
++                e
++            );
++        }
++    }
++
++    #[inline]
++    pub fn focus_window(&self) {
++        let visibility = {
++            let mut shared_state = self.shared_state_lock();
++            match shared_state.visibility {
++                Visibility::YesWait => {
++                    shared_state.pending_focus = true;
++                    return;
++                },
++                Visibility::Yes => {
++                    shared_state.pending_focus = false;
++                    Visibility::Yes
++                },
++                Visibility::No => Visibility::No,
+             }
++        };
++
++        if visibility != Visibility::Yes {
++            return;
++        }
++
++        let atoms = self.xconn.atoms();
++        let state_atom = atoms[WM_STATE];
++        let state_type_atom = atoms[CARD32];
++        let is_minimized = if let Ok(state) =
++            self.xconn.get_property::<u32>(self.xwindow, state_atom, state_type_atom)
++        {
++            state.contains(&super::ICONIC_STATE)
++        } else {
++            false
++        };
++
++        if !is_minimized {
++            self.request_x11_focus();
+         }
+     }
+ 
 diff --git a/src/platform_impl/linux/x11/xdisplay.rs b/src/platform_impl/linux/x11/xdisplay.rs
 index 79da0d1..0866c2a 100644
 --- a/src/platform_impl/linux/x11/xdisplay.rs
@@ -8459,10 +8662,77 @@ index 3bfce68..f370f5a 100644
  mod orbital;
  #[cfg(web_platform)]
 diff --git a/src/platform_impl/web/web_sys/event.rs b/src/platform_impl/web/web_sys/event.rs
-index ddd1257..097c8e7 100644
+index ddd1257..7f2e0e8 100644
 --- a/src/platform_impl/web/web_sys/event.rs
 +++ b/src/platform_impl/web/web_sys/event.rs
-@@ -210,6 +210,21 @@ pub fn keyboard_modifiers(event: &KeyboardEvent) -> ModifiersState {
+@@ -6,7 +6,7 @@ use smol_str::SmolStr;
+ use std::cell::OnceCell;
+ use wasm_bindgen::prelude::wasm_bindgen;
+ use wasm_bindgen::{JsCast, JsValue};
+-use web_sys::{KeyboardEvent, MouseEvent, PointerEvent, WheelEvent};
++use web_sys::{HtmlCanvasElement, KeyboardEvent, MouseEvent, PointerEvent, WheelEvent};
+ 
+ use super::Engine;
+ 
+@@ -97,6 +97,39 @@ pub fn mouse_position(event: &MouseEvent) -> LogicalPosition<f64> {
+     LogicalPosition { x: event.offset_x(), y: event.offset_y() }
+ }
+ 
++pub fn mouse_client_position(event: &MouseEvent) -> LogicalPosition<f64> {
++    #[wasm_bindgen]
++    extern "C" {
++        type MouseEventClientExt;
++
++        #[wasm_bindgen(method, getter, js_name = clientX)]
++        fn client_x(this: &MouseEventClientExt) -> f64;
++
++        #[wasm_bindgen(method, getter, js_name = clientY)]
++        fn client_y(this: &MouseEventClientExt) -> f64;
++    }
++
++    let event: &MouseEventClientExt = event.unchecked_ref();
++
++    LogicalPosition { x: event.client_x(), y: event.client_y() }
++}
++
++pub fn canvas_origin(canvas: &HtmlCanvasElement) -> LogicalPosition<f64> {
++    let rect = canvas.get_bounding_client_rect();
++    LogicalPosition {
++        x: rect.left() + f64::from(canvas.client_left()),
++        y: rect.top() + f64::from(canvas.client_top()),
++    }
++}
++
++pub fn mouse_position_in_origin(
++    event: &MouseEvent,
++    origin: LogicalPosition<f64>,
++) -> LogicalPosition<f64> {
++    let client = mouse_client_position(event);
++    LogicalPosition { x: client.x - origin.x, y: client.y - origin.y }
++}
++
+ // TODO: Remove this when Firefox supports correct movement values in coalesced events and browsers
+ // have agreed on what coordinate space `movementX/Y` is using.
+ // See <https://bugzilla.mozilla.org/show_bug.cgi?id=1753724>.
+@@ -113,7 +146,7 @@ impl MouseDelta {
+             Some(Engine::Chromium) => Self::Chromium,
+             // Firefox has wrong movement values in coalesced events.
+             Some(Engine::Gecko) if has_coalesced_events_support(event) => Self::Gecko {
+-                old_position: mouse_position(event),
++                old_position: mouse_client_position(event),
+                 old_delta: LogicalPosition::new(
+                     event.movement_x() as f64,
+                     event.movement_y() as f64,
+@@ -129,7 +162,7 @@ impl MouseDelta {
+                 PhysicalPosition::new(event.movement_x(), event.movement_y()).into()
+             },
+             MouseDelta::Gecko { old_position, old_delta } => {
+-                let new_position = mouse_position(event);
++                let new_position = mouse_client_position(event);
+                 let x = new_position.x - old_position.x + old_delta.x;
+                 let y = new_position.y - old_position.y + old_delta.y;
+                 *old_position = new_position;
+@@ -210,6 +243,21 @@ pub fn keyboard_modifiers(event: &KeyboardEvent) -> ModifiersState {
      if event.meta_key() {
          state |= ModifiersState::SUPER;
      }
@@ -8484,7 +8754,7 @@ index ddd1257..097c8e7 100644
  
      state
  }
-@@ -229,6 +244,21 @@ pub fn mouse_modifiers(event: &MouseEvent) -> ModifiersState {
+@@ -229,6 +277,21 @@ pub fn mouse_modifiers(event: &MouseEvent) -> ModifiersState {
      if event.meta_key() {
          state |= ModifiersState::SUPER;
      }
@@ -8506,6 +8776,66 @@ index ddd1257..097c8e7 100644
  
      state
  }
+@@ -236,14 +299,16 @@ pub fn mouse_modifiers(event: &MouseEvent) -> ModifiersState {
+ pub fn pointer_move_event(event: PointerEvent) -> impl Iterator<Item = PointerEvent> {
+     // make a single iterator depending on the availability of coalesced events
+     if has_coalesced_events_support(&event) {
+-        None.into_iter().chain(
+-            Some(event.get_coalesced_events().into_iter().map(PointerEvent::unchecked_from_js))
+-                .into_iter()
+-                .flatten(),
+-        )
+-    } else {
+-        Some(event).into_iter().chain(None.into_iter().flatten())
++        let coalesced = event.get_coalesced_events();
++        if coalesced.length() > 0 {
++            return None.into_iter().chain(
++                Some(coalesced.into_iter().map(PointerEvent::unchecked_from_js))
++                    .into_iter()
++                    .flatten(),
++            );
++        }
+     }
++    Some(event).into_iter().chain(None.into_iter().flatten())
+ }
+ 
+ // TODO: Remove when Safari supports `getCoalescedEvents`.
+diff --git a/src/platform_impl/web/web_sys/pointer.rs b/src/platform_impl/web/web_sys/pointer.rs
+index 3ee168b..30ca983 100644
+--- a/src/platform_impl/web/web_sys/pointer.rs
++++ b/src/platform_impl/web/web_sys/pointer.rs
+@@ -194,14 +194,18 @@ impl PointerHandler {
+                 }
+ 
+                 // pointer move event
++                // Sample the canvas padding-box origin once per outer `pointermove` and derive
++                // coalesced coordinates from `clientX/clientY`, avoiding per-sample `offsetX/Y`
++                // layout hit-tests and WebKit/Gecko undispatched-event offset jumps.
+                 let scale = super::scale_factor(&window);
++                let origin = event::canvas_origin(&canvas);
+                 match event.pointer_type().as_str() {
+                     "touch" => touch_handler(
+                         modifiers,
+                         id,
+                         &mut event::pointer_move_event(event).map(|event| {
+                             (
+-                                event::mouse_position(&event).to_physical(scale),
++                                event::mouse_position_in_origin(&event, origin).to_physical(scale),
+                                 Force::Normalized(event.pressure() as f64),
+                             )
+                         }),
+@@ -209,8 +213,9 @@ impl PointerHandler {
+                     _ => mouse_handler(
+                         modifiers,
+                         id,
+-                        &mut event::pointer_move_event(event)
+-                            .map(|event| event::mouse_position(&event).to_physical(scale)),
++                        &mut event::pointer_move_event(event).map(|event| {
++                            event::mouse_position_in_origin(&event, origin).to_physical(scale)
++                        }),
+                     ),
+                 };
+             }));
 diff --git a/src/platform_impl/windows/dark_mode.rs b/src/platform_impl/windows/dark_mode.rs
 index 366e44c..67c4fc5 100644
 --- a/src/platform_impl/windows/dark_mode.rs
@@ -11589,3 +11919,482 @@ index 8e24a4f..868f22e 100644
 +        );
 +    }
 +}
+diff --git a/src/platform_impl/web/web_sys/intersection_handle.rs b/src/platform_impl/web/web_sys/intersection_handle.rs
+index 9f63e84cb1..a6fffbf4e2 100644
+--- a/src/platform_impl/web/web_sys/intersection_handle.rs
++++ b/src/platform_impl/web/web_sys/intersection_handle.rs
+@@ -14,7 +14,10 @@ impl IntersectionObserverHandle {
+         F: 'static + FnMut(bool),
+     {
+         let closure = Closure::new(move |entries: Array| {
+-            let entry: IntersectionObserverEntry = entries.get(0).unchecked_into();
++            let Some(last) = entries.length().checked_sub(1) else {
++                return;
++            };
++            let entry: IntersectionObserverEntry = entries.get(last).unchecked_into();
+             callback(entry.is_intersecting());
+         });
+         let observer = IntersectionObserver::new(closure.as_ref().unchecked_ref())
+diff --git a/src/platform/web.rs b/src/platform/web.rs
+index f257ca416b..46c53c9660 100644
+--- a/src/platform/web.rs
++++ b/src/platform/web.rs
+@@ -464,2 +464,14 @@ impl Display for CustomCursorError {
+
+ impl Error for CustomCursorError {}
++
++/// Disconnects every browser observer (`ResizeObserver`, `IntersectionObserver`),
++/// `MediaQueryList` listener, DOM event listener, pending `requestAnimationFrame`, and
++/// scheduled timer owned by winit's web backend.
++///
++/// Safe to invoke from a `wasm32` panic hook (without borrowing winit's event-loop or
++/// canvas `RefCell`s) so tearing down or restarting a module in place leaves no dead
++/// observers firing back into the old instance.
++pub fn detach_all_web_listeners() {
++    #[cfg(web_platform)]
++    crate::platform_impl::detach_all_web_listeners();
++}
+diff --git a/src/platform_impl/web/mod.rs b/src/platform_impl/web/mod.rs
+index 969d8bb188..fbbd6e2cc7 100644
+--- a/src/platform_impl/web/mod.rs
++++ b/src/platform_impl/web/mod.rs
+@@ -43,4 +43,8 @@ pub use self::window::{PlatformSpecificWindowAttributes, Window, WindowId};
+ pub(crate) use self::keyboard::KeyEventExtra;
+ use self::web_sys as backend;
++
++pub(crate) fn detach_all_web_listeners() {
++    backend::detach_all();
++}
+ pub(crate) use crate::icon::NoIcon as PlatformIcon;
+ pub(crate) use crate::platform_impl::Fullscreen;
+diff --git a/src/platform_impl/web/web_sys/animation_frame.rs b/src/platform_impl/web/web_sys/animation_frame.rs
+index 17aa8f6808..4666062b96 100644
+--- a/src/platform_impl/web/web_sys/animation_frame.rs
++++ b/src/platform_impl/web/web_sys/animation_frame.rs
+@@ -4,8 +4,11 @@ use wasm_bindgen::closure::Closure;
+ use wasm_bindgen::JsCast;
+
++use super::detach::DetachGuard;
++
+ pub struct AnimationFrameHandler {
+     window: web_sys::Window,
+     closure: Closure<dyn FnMut()>,
+     handle: Rc<Cell<Option<i32>>>,
++    _detach: DetachGuard,
+ }
+
+@@ -17,6 +20,13 @@ impl AnimationFrameHandler {
+             move || handle.set(None)
+         });
++        let detach_window = window.clone();
++        let detach_handle = handle.clone();
++        let _detach = DetachGuard::new(move || {
++            if let Some(id) = detach_handle.take() {
++                let _ = detach_window.cancel_animation_frame(id);
++            }
++        });
+
+-        Self { window, closure, handle }
++        Self { window, closure, handle, _detach }
+     }
+
+diff --git a/src/platform_impl/web/web_sys/detach.rs b/src/platform_impl/web/web_sys/detach.rs
+new file mode 100644
+index 0000000000..3868e7907e
+--- /dev/null
++++ b/src/platform_impl/web/web_sys/detach.rs
+@@ -0,0 +1,66 @@
++//! Thread-local detach registry for winit's web backend observers, DOM listeners, media-query
++//! listeners, animation-frame requests, and scheduled timers.
++//!
++//! Allows fatal `wasm32` panic teardown (`winit::platform::web::detach_all_web_listeners`) to
++//! disconnect every browser callback immediately using cloned JS handles without borrowing
++//! `Canvas` or `Runner` `RefCell`s that may be held on the panicking call stack.
++
++use std::cell::RefCell;
++
++struct Entry {
++    id: u64,
++    detach: Box<dyn FnOnce()>,
++}
++
++#[derive(Default)]
++struct Registry {
++    next_id: u64,
++    entries: Vec<Entry>,
++}
++
++thread_local! {
++    static REGISTRY: RefCell<Registry> = RefCell::default();
++}
++
++#[derive(Debug)]
++pub(crate) struct DetachGuard(u64);
++
++impl DetachGuard {
++    pub(crate) fn new(detach: impl FnOnce() + 'static) -> Self {
++        let id = REGISTRY.with(|reg| {
++            let mut reg = reg.borrow_mut();
++            let id = reg.next_id.wrapping_add(1).max(1);
++            reg.next_id = id;
++            reg.entries.push(Entry { id, detach: Box::new(detach) });
++            id
++        });
++        Self(id)
++    }
++}
++
++impl Drop for DetachGuard {
++    fn drop(&mut self) {
++        let id = self.0;
++        REGISTRY
++            .try_with(|reg| {
++                if let Ok(mut reg) = reg.try_borrow_mut() {
++                    reg.entries.retain(|entry| entry.id != id);
++                }
++            })
++            .ok();
++    }
++}
++
++/// Disconnects every registered browser observer, DOM event listener, media-query listener,
++/// animation-frame request, and scheduled timer owned by winit's web backend.
++pub(crate) fn detach_all() {
++    let entries = REGISTRY.with(|reg| {
++        let Ok(mut reg) = reg.try_borrow_mut() else {
++            return Vec::new();
++        };
++        std::mem::take(&mut reg.entries)
++    });
++    for entry in entries.into_iter().rev() {
++        (entry.detach)();
++    }
++}
+diff --git a/src/platform_impl/web/web_sys/event_handle.rs b/src/platform_impl/web/web_sys/event_handle.rs
+index 4474af3ca5..dea768cd12 100644
+--- a/src/platform_impl/web/web_sys/event_handle.rs
++++ b/src/platform_impl/web/web_sys/event_handle.rs
+@@ -1,9 +1,13 @@
++use js_sys::Function;
+ use wasm_bindgen::prelude::Closure;
+ use wasm_bindgen::JsCast;
+ use web_sys::EventTarget;
+
++use super::detach::DetachGuard;
++
+ pub struct EventListenerHandle<T: ?Sized> {
+     target: EventTarget,
+     event_type: &'static str,
++    _detach: DetachGuard,
+     listener: Closure<T>,
+ }
+@@ -15,8 +19,14 @@ impl<T: ?Sized> EventListenerHandle<T> {
+     {
+         let target = target.into();
++        let listener_fn: &Function = listener.as_ref().unchecked_ref();
+         target
+-            .add_event_listener_with_callback(event_type, listener.as_ref().unchecked_ref())
++            .add_event_listener_with_callback(event_type, listener_fn)
+             .expect("Failed to add event listener");
+-        EventListenerHandle { target, event_type, listener }
++        let detach_target = target.clone();
++        let detach_fn = listener_fn.clone();
++        let _detach = DetachGuard::new(move || {
++            let _ = detach_target.remove_event_listener_with_callback(event_type, &detach_fn);
++        });
++        EventListenerHandle { target, event_type, _detach, listener }
+     }
+ }
+diff --git a/src/platform_impl/web/web_sys/intersection_handle.rs b/src/platform_impl/web/web_sys/intersection_handle.rs
+index a6fffbf4e2..405bd809d5 100644
+--- a/src/platform_impl/web/web_sys/intersection_handle.rs
++++ b/src/platform_impl/web/web_sys/intersection_handle.rs
+@@ -4,6 +4,9 @@ use wasm_bindgen::JsCast;
+ use web_sys::{Element, IntersectionObserver, IntersectionObserverEntry};
+
++use super::detach::DetachGuard;
++
+ pub(super) struct IntersectionObserverHandle {
+     observer: IntersectionObserver,
++    _detach: DetachGuard,
+     _closure: Closure<dyn FnMut(Array)>,
+ }
+@@ -25,6 +28,8 @@ impl IntersectionObserverHandle {
+             .expect("Invalid `options`");
+         observer.observe(element);
++        let detach_observer = observer.clone();
++        let _detach = DetachGuard::new(move || detach_observer.disconnect());
+
+-        Self { observer, _closure: closure }
++        Self { observer, _detach, _closure: closure }
+     }
+ }
+diff --git a/src/platform_impl/web/web_sys/media_query_handle.rs b/src/platform_impl/web/web_sys/media_query_handle.rs
+index 766157a681..960a4410bb 100644
+--- a/src/platform_impl/web/web_sys/media_query_handle.rs
++++ b/src/platform_impl/web/web_sys/media_query_handle.rs
+@@ -1,8 +1,12 @@
++use js_sys::Function;
+ use wasm_bindgen::prelude::Closure;
+ use wasm_bindgen::JsCast;
+ use web_sys::MediaQueryList;
+
++use super::detach::DetachGuard;
++
+ pub(super) struct MediaQueryListHandle {
+     mql: MediaQueryList,
++    _detach: DetachGuard,
+     closure: Closure<dyn FnMut()>,
+ }
+@@ -25,8 +29,13 @@ impl MediaQueryListHandle {
+         // `MediaQueryListEvent` instead of cloning the `MediaQueryList`.
+         // Requires Safari v14.
+-        mql.add_listener_with_opt_callback(Some(closure.as_ref().unchecked_ref()))
+-            .expect("Invalid listener");
++        let listener_fn: &Function = closure.as_ref().unchecked_ref();
++        mql.add_listener_with_opt_callback(Some(listener_fn)).expect("Invalid listener");
++        let detach_mql = mql.clone();
++        let detach_fn = listener_fn.clone();
++        let _detach = DetachGuard::new(move || {
++            let _ = detach_mql.remove_listener_with_opt_callback(Some(&detach_fn));
++        });
+
+-        Self { mql, closure }
++        Self { mql, _detach, closure }
+     }
+
+diff --git a/src/platform_impl/web/web_sys/mod.rs b/src/platform_impl/web/web_sys/mod.rs
+index 08962b49bc..b69c8bfa50 100644
+--- a/src/platform_impl/web/web_sys/mod.rs
++++ b/src/platform_impl/web/web_sys/mod.rs
+@@ -1,4 +1,5 @@
+ mod animation_frame;
+ mod canvas;
++mod detach;
+ pub mod event;
+ mod event_handle;
+@@ -13,4 +14,5 @@ use std::sync::OnceLock;
+
+ pub use self::canvas::{Canvas, Style};
++pub(crate) use self::detach::detach_all;
+ pub use self::event::ButtonsState;
+ pub use self::event_handle::EventListenerHandle;
+diff --git a/src/platform_impl/web/web_sys/resize_scaling.rs b/src/platform_impl/web/web_sys/resize_scaling.rs
+index 4d10b3ac01..2380a23f2f 100644
+--- a/src/platform_impl/web/web_sys/resize_scaling.rs
++++ b/src/platform_impl/web/web_sys/resize_scaling.rs
+@@ -12,4 +12,5 @@ use crate::dpi::{LogicalSize, PhysicalSize};
+ use super::super::backend;
+ use super::canvas::Style;
++use super::detach::DetachGuard;
+ use super::media_query_handle::MediaQueryListHandle;
+
+@@ -56,4 +57,5 @@ struct ResizeScaleInternal {
+     mql: RefCell<MediaQueryListHandle>,
+     observer: ResizeObserver,
++    _observer_detach: DetachGuard,
+     _observer_closure: Closure<dyn FnMut(Array, ResizeObserver)>,
+     scale_handler: Box<dyn Fn(PhysicalSize<u32>, f64)>,
+@@ -99,4 +101,6 @@ impl ResizeScaleInternal {
+             });
+             let observer = Self::create_observer(&canvas, observer_closure.as_ref());
++            let detach_observer = observer.clone();
++            let _observer_detach = DetachGuard::new(move || detach_observer.disconnect());
+
+             Self {
+@@ -107,4 +111,5 @@ impl ResizeScaleInternal {
+                 mql: RefCell::new(mql),
+                 observer,
++                _observer_detach,
+                 _observer_closure: observer_closure,
+                 scale_handler: Box::new(scale_handler),
+diff --git a/src/platform_impl/web/web_sys/schedule.rs b/src/platform_impl/web/web_sys/schedule.rs
+index eb9706843d..1c1d7870d3 100644
+--- a/src/platform_impl/web/web_sys/schedule.rs
++++ b/src/platform_impl/web/web_sys/schedule.rs
+@@ -11,7 +11,10 @@ use web_sys::{
+ use crate::platform::web::{PollStrategy, WaitUntilStrategy};
+
++use super::detach::DetachGuard;
++
+ #[derive(Debug)]
+ pub struct Schedule {
+     _closure: Closure<dyn FnMut()>,
++    _detach: DetachGuard,
+     inner: Inner,
+ }
+@@ -103,5 +106,7 @@ impl Schedule {
+         });
+
+-        Schedule { _closure: closure, inner: Inner::Scheduler { controller } }
++        let detach_controller = controller.clone();
++        let _detach = DetachGuard::new(move || detach_controller.abort());
++        Schedule { _closure: closure, _detach, inner: Inner::Scheduler { controller } }
+     }
+
+@@ -115,5 +120,7 @@ impl Schedule {
+             .expect("Failed to request idle callback");
+
+-        Schedule { _closure: closure, inner: Inner::IdleCallback { window, handle } }
++        let detach_window = window.clone();
++        let _detach = DetachGuard::new(move || detach_window.cancel_idle_callback(handle));
++        Schedule { _closure: closure, _detach, inner: Inner::IdleCallback { window, handle } }
+     }
+
+@@ -157,6 +164,14 @@ impl Schedule {
+         .expect("Failed to set timeout");
+
++        let detach_window = window.clone();
++        let detach_port = port_1.clone();
++        let _detach = DetachGuard::new(move || {
++            detach_window.clear_timeout_with_handle(handle);
++            detach_port.close();
++            detach_port.set_onmessage(None);
++        });
+         Schedule {
+             _closure: closure,
++            _detach,
+             inner: Inner::Timeout {
+                 window,
+@@ -203,5 +218,10 @@ impl Schedule {
+             .expect("`Worker.postMessage()` is not expected to fail");
+
+-        Schedule { _closure: closure, inner: Inner::Worker(port_1) }
++        let detach_port = port_1.clone();
++        let _detach = DetachGuard::new(move || {
++            detach_port.close();
++            detach_port.set_onmessage(None);
++        });
++        Schedule { _closure: closure, _detach, inner: Inner::Worker(port_1) }
+     }
+ }
+diff --git a/src/platform_impl/web/event_loop/runner.rs b/src/platform_impl/web/event_loop/runner.rs
+index d9ba3d3734..8fd755ebd2 100644
+--- a/src/platform_impl/web/event_loop/runner.rs
++++ b/src/platform_impl/web/event_loop/runner.rs
+@@ -198,6 +198,7 @@ impl Shared {
+
+     pub fn notify_destroy_window(&self, id: WindowId) {
+         self.0.destroy_pending.borrow_mut().push_back(id);
++        self.send_events::<EventWrapper>(iter::empty());
+     }
+
+     // Set the event callback to use for the event loop runner
+@@ -384,21 +385,14 @@ impl Shared {
+             "visibilitychange",
+             Closure::new(move |_| {
+                 if !runner.0.suspended.get() {
+-                    for (id, canvas, _) in &*runner.0.all_canvases.borrow() {
+-                        if let Some(canvas) = canvas.upgrade() {
+-                            let is_visible = backend::is_visible(runner.document());
+-                            // only fire if:
+-                            // - not visible and intersects
+-                            // - not visible and we don't know if it intersects yet
+-                            // - visible and intersects
+-                            if let (false, Some(true) | None) | (true, Some(true)) =
+-                                (is_visible, canvas.borrow().is_intersecting)
+-                            {
+-                                runner.send_event(Event::WindowEvent {
+-                                    window_id: *id,
+-                                    event: WindowEvent::Occluded(!is_visible),
+-                                });
+-                            }
++                    let canvases: Vec<_> = runner.0.all_canvases.borrow().iter().map(|(id, c, _)| (*id, c.clone())).collect();
++                    for (window_id, canvas) in canvases {
++                        let Some(canvas) = canvas.upgrade() else { continue };
++                        let is_visible = backend::is_visible(runner.document());
++                        let fire = matches!((is_visible, canvas.borrow().is_intersecting), (false, Some(true) | None) | (true, Some(true)));
++                        drop(canvas);
++                        if fire {
++                            runner.send_event(Event::WindowEvent { window_id, event: WindowEvent::Occluded(!is_visible) });
+                         }
+                     }
+                 }
+@@ -542,13 +536,16 @@ impl Shared {
+     // Process the destroy-pending windows. This should only be called from
+     // `run_until_cleared`, somewhere between emitting `NewEvents` and `AboutToWait`.
+     fn process_destroy_pending_windows(&self) {
+-        while let Some(id) = self.0.destroy_pending.borrow_mut().pop_front() {
+-            self.0.all_canvases.borrow_mut().retain(|&(item_id, ..)| item_id != id);
+-            self.handle_event(Event::WindowEvent {
+-                window_id: id,
+-                event: crate::event::WindowEvent::Destroyed,
+-            });
++        loop {
++            let Some(id) = self.0.destroy_pending.borrow_mut().pop_front() else { break };
++            let mut removed = Vec::new();
++            let mut canvases = self.0.all_canvases.borrow_mut();
++            let mut i = 0;
++            while i < canvases.len() { if canvases[i].0 == id { removed.push(canvases.swap_remove(i)); } else { i += 1; } }
++            drop(canvases);
++            drop(removed);
+             self.0.redraw_pending.borrow_mut().remove(&id);
++            self.handle_event(Event::WindowEvent { window_id: id, event: crate::event::WindowEvent::Destroyed });
+         }
+     }
+
+@@ -570,8 +567,10 @@ impl Shared {
+                 event: WindowEvent::RedrawRequested,
+             });
+         }
++        self.process_destroy_pending_windows();
+
+         self.handle_event(Event::AboutToWait);
++        self.process_destroy_pending_windows();
+
+         self.apply_control_flow();
+         // If the event loop is closed, it has been closed this iteration and now the closing
+diff --git a/src/platform_impl/web/window.rs b/src/platform_impl/web/window.rs
+index 29ca730299..618b2912bc 100644
+--- a/src/platform_impl/web/window.rs
++++ b/src/platform_impl/web/window.rs
+@@ -12,7 +12,7 @@ use super::r#async::Dispatcher;
+ use super::{backend, ActiveEventLoop, Fullscreen};
+ use web_sys::HtmlCanvasElement;
+
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+ use std::collections::VecDeque;
+ use std::rc::Rc;
+ use std::sync::Arc;
+@@ -25,7 +25,7 @@ pub struct Inner {
+     id: WindowId,
+     pub window: web_sys::Window,
+     canvas: Rc<RefCell<backend::Canvas>>,
+-    destroy_fn: Option<Box<dyn FnOnce()>>,
++    destroy_fn: Cell<Option<Box<dyn FnOnce()>>>,
+ }
+
+ impl Window {
+@@ -51,7 +51,7 @@ impl Window {
+         let runner = target.runner.clone();
+         let destroy_fn = Box::new(move || runner.notify_destroy_window(RootWI(id)));
+
+-        let inner = Inner { id, window: window.clone(), canvas, destroy_fn: Some(destroy_fn) };
++        let inner = Inner { id, window: window.clone(), canvas, destroy_fn: Cell::new(Some(destroy_fn)) };
+
+         inner.set_title(&attr.title);
+         inner.set_maximized(attr.maximized);
+@@ -420,8 +420,22 @@ impl Inner {
+     }
+ }
+
++impl Drop for Window {
++    fn drop(&mut self) {
++        self.inner.dispatch(|inner| {
++            if let Ok(mut canvas) = inner.canvas.try_borrow_mut() {
++                canvas.remove_listeners();
++            }
++            if let Some(destroy_fn) = inner.destroy_fn.take() {
++                destroy_fn();
++            }
++        });
++    }
++}
++
+ impl Drop for Inner {
+     fn drop(&mut self) {
++        self.canvas.borrow_mut().remove_listeners();
+         if let Some(destroy_fn) = self.destroy_fn.take() {
+             destroy_fn();
+         }

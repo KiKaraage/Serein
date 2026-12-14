@@ -72,12 +72,17 @@ pub(crate) struct BlockImageState {
     pub(crate) mip_levels: Vec<u32>,
     pub(crate) keys: Vec<Option<(u64, u32, u64, u64)>>,
     pub(crate) page_kinds: Vec<Option<PageTexKind>>,
+    pub(crate) page_rings: Vec<Option<crate::upload::page_ring::PageTextureRing>>,
+    /// Monotonic bind-group generation bumped by `Renderer::rebind_all` so parked ring spares
+    /// lazily rebuild obsolete bind groups on rotation instead of restoring stale atlas/outline binds.
+    pub(crate) bind_gen: u64,
     pub(crate) textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
     pub(crate) standalone_textures: rustc_hash::FxHashMap<u64, BlockGpuTexture>,
     /// Dirty-page incremental sync cursor matching the last uploaded `ImageAtlas`.
     pub(crate) last_atlas_id: Option<u64>,
     pub(crate) last_full_sync_epoch: u64,
     pub(crate) last_dirty_epoch: u64,
+    pub(crate) last_layout_gen: u64,
     pub(crate) needs_full_sync: bool,
     /// Page indices that could not bind on a prior frame (e.g. awaiting async reload/upload).
     pub(crate) retry_pages: Vec<usize>,
@@ -93,11 +98,14 @@ impl Default for BlockImageState {
             mip_levels: Vec::new(),
             keys: Vec::new(),
             page_kinds: Vec::new(),
+            page_rings: Vec::new(),
+            bind_gen: 0,
             textures: rustc_hash::FxHashMap::default(),
             standalone_textures: rustc_hash::FxHashMap::default(),
             last_atlas_id: None,
             last_full_sync_epoch: 0,
             last_dirty_epoch: 0,
+            last_layout_gen: 0,
             needs_full_sync: true,
             retry_pages: Vec::new(),
             dirty_scratch: Vec::new(),
@@ -194,6 +202,9 @@ impl Renderer {
     /// in O(1), immediately dropping unused shared block/standalone textures with zero scans.
     pub(crate) fn unbind_image_page(&mut self, index: usize) -> bool {
         let had = self.images.get_mut(index).and_then(Option::take).is_some();
+        if let Some(ring) = self.uploads.block_images.page_rings.get_mut(index) {
+            *ring = None;
+        }
         if let Some(m) = self.uploads.block_images.mip_levels.get_mut(index) {
             *m = 0;
         }
@@ -231,6 +242,9 @@ impl Renderer {
                 #[cfg(not(target_arch = "wasm32"))]
                 PageTexKind::SharedTail(_, _) => {}
             }
+        }
+        if had {
+            self.layers.bump_image_structural_gen_only();
         }
         had
     }
@@ -324,6 +338,11 @@ impl Renderer {
                 if let Some((tex, _)) = slot {
                     f(idx, tex);
                 }
+                if let Some(Some(ring)) = blocks.page_rings.get(idx) {
+                    for spare in ring.spares() {
+                        f(idx, spare);
+                    }
+                }
             }
             return;
         }
@@ -341,6 +360,11 @@ impl Renderer {
                 seen.push(*source_id);
             }
             f(idx, tex);
+            if let Some(Some(ring)) = blocks.page_rings.get(idx) {
+                for spare in ring.spares() {
+                    f(idx, spare);
+                }
+            }
         }
     }
 
@@ -356,6 +380,7 @@ impl Renderer {
         index: usize,
         meta: BlockPageMeta,
         #[cfg(not(target_arch = "wasm32"))] uploader_key: Option<u64>,
+        is_new_append: bool,
         dropped_or_replaced: &mut bool,
     ) -> bool {
         let (bw, bh) = meta.format.block_dimensions();
@@ -412,7 +437,8 @@ impl Renderer {
                     .as_ref()
                     .is_some_and(|(t, _)| *t == uploaded.texture);
             if !same_binding {
-                *dropped_or_replaced |= self.unbind_image_page(index);
+                let replaced = self.unbind_image_page(index);
+                *dropped_or_replaced |= replaced;
                 let bind = Self::image_bind_group_mip(
                     device,
                     &self.bind_layout,
@@ -431,7 +457,11 @@ impl Renderer {
                 if let Some(bt) = self.uploads.block_images.textures.get_mut(&meta.source_id) {
                     bt.ref_count = bt.ref_count.saturating_add(1);
                 }
-                self.layers.bump_image_version(index);
+                if is_new_append && !replaced {
+                    self.layers.bump_image_version_preserving_uvs(index);
+                } else {
+                    self.layers.bump_image_version(index);
+                }
                 self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);
                 self.layers.bump_image_page_content(index);
@@ -492,7 +522,7 @@ impl Renderer {
                 if rune_image::gpu_budget_active() {
                     let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
                     let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-                    let control = crate::upload::head_control::ManagedHeadTexture::new(
+                    let control = crate::upload::head_control::ManagedHeadTexture::new_control(
                         texture.clone(),
                         None,
                         self.device_key.as_u64(),
@@ -525,7 +555,8 @@ impl Renderer {
                 && self.uploads.block_images.mip_levels[index] == meta.mip_level
                 && self.images[index].as_ref().is_some_and(|(t, _)| *t == bt_tex);
             if !same_binding {
-                *dropped_or_replaced |= self.unbind_image_page(index);
+                let replaced = self.unbind_image_page(index);
+                *dropped_or_replaced |= replaced;
                 let bind = Self::image_bind_group_mip(
                     device,
                     &self.bind_layout,
@@ -544,7 +575,11 @@ impl Renderer {
                 if let Some(bt) = self.uploads.block_images.textures.get_mut(&meta.source_id) {
                     bt.ref_count = bt.ref_count.saturating_add(1);
                 }
-                self.layers.bump_image_version(index);
+                if is_new_append && !replaced {
+                    self.layers.bump_image_version_preserving_uvs(index);
+                } else {
+                    self.layers.bump_image_version(index);
+                }
                 self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);
                 self.layers.bump_image_page_content(index);
@@ -573,7 +608,8 @@ impl Renderer {
                 images.clear_page_uploads(index);
                 return false;
             };
-            *dropped_or_replaced |= self.unbind_image_page(index);
+            let replaced = self.unbind_image_page(index);
+            *dropped_or_replaced |= replaced;
             let texture = Self::block_image_texture(device, target_format, phys_page_w, phys_page_h, 1);
             let row_bytes = (phys_page_w / bw) * 16;
             let rows = phys_page_h / bh;
@@ -601,7 +637,7 @@ impl Renderer {
             if rune_image::gpu_budget_active() {
                 let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
                 let logical_bytes = crate::residency::texture_logical_bytes(&texture);
-                let control = crate::upload::head_control::ManagedHeadTexture::new(
+                let control = crate::upload::head_control::ManagedHeadTexture::new_control(
                     texture.clone(),
                     None,
                     self.device_key.as_u64(),
@@ -631,7 +667,11 @@ impl Renderer {
             self.uploads.block_images.keys[index] = Some(key);
             self.uploads.block_images.page_kinds[index] = None;
             images.finish_block_upload(index, upload);
-            self.layers.bump_image_version(index);
+            if is_new_append && !replaced {
+                self.layers.bump_image_version_preserving_uvs(index);
+            } else {
+                self.layers.bump_image_version(index);
+            }
             self.layers.sync_uploaded_image_slots(index, images);
             self.layers.invalidate_caches_for_image_page(index);
             self.layers.bump_image_page_content(index);
@@ -661,7 +701,8 @@ impl Renderer {
             images.clear_page_uploads(index);
             return false;
         };
-        *dropped_or_replaced |= self.unbind_image_page(index);
+        let replaced = self.unbind_image_page(index);
+        *dropped_or_replaced |= replaced;
         let texture = if meta.srgb {
             Self::image_texture(device, w, h)
         } else {
@@ -700,7 +741,11 @@ impl Renderer {
         self.uploads.block_images.keys[index] = Some(key);
         self.uploads.block_images.page_kinds[index] = None;
         images.finish_block_upload(index, upload);
-        self.layers.bump_image_version(index);
+        if is_new_append && !replaced {
+            self.layers.bump_image_version_preserving_uvs(index);
+        } else {
+            self.layers.bump_image_version(index);
+        }
         self.layers.sync_uploaded_image_slots(index, images);
         self.layers.invalidate_caches_for_image_page(index);
         self.layers.bump_image_page_content(index);

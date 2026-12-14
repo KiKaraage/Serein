@@ -1,6 +1,8 @@
 //! Budgeted GPU head texture control (`ManagedHeadTexture` -> `MTLPurgeableState` + release) and
 //! fixed-size block-compressed tail shelf page upload for [`Renderer`].
 
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use rune_image::pixels::ImageAtlas;
@@ -8,6 +10,9 @@ use rune_image::{BlockFormat, GpuHeadControl, GpuResidentSlot};
 
 use crate::Renderer;
 use crate::upload::compressed::{ImageSlotTexture, block_wgpu_format};
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod pinned;
 
 /// Tracks `ImageAtlas` IDs whose drawn heads are pinned against background-upload eviction until
 /// the current frame's `queue.submit` completes (or this renderer drops).
@@ -27,6 +32,7 @@ impl PinnedBudgetAtlases {
     }
 
     pub(crate) fn unpin_all(&self) {
+        drain_pending_head_drops();
         let ids = {
             let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if list.is_empty() {
@@ -67,42 +73,140 @@ impl Drop for PinnedBudgetAtlases {
     }
 }
 
-/// Wrapper around `wgpu::Texture` so [`ManagedHeadTexture`] satisfies `Send + Sync` on
-/// single-threaded `wasm32` where WebGPU handles contain `!Send` `Rc` / JS references.
-struct HeadTexture(wgpu::Texture);
+#[cfg(target_arch = "wasm32")]
+mod wasm_store {
+    use std::cell::RefCell;
+    use std::sync::Arc;
 
-// SAFETY: `wasm32` without `atomics` is strictly single-threaded; all accesses and drops of the
-// wrapped `wgpu::Texture` occur on that single thread.
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-#[allow(unsafe_code)]
-unsafe impl Send for HeadTexture {}
+    use super::pinned::{self, Disposition, OwnerInbox, OwnerTable};
 
-// SAFETY: `wasm32` without `atomics` is strictly single-threaded; no cross-thread access to the
-// wrapped `wgpu::Texture` can occur, and `ManagedHeadTexture` also serializes access behind a
-// `Mutex`.
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-#[allow(unsafe_code)]
-unsafe impl Sync for HeadTexture {}
+    thread_local! {
+        static OWNER: RefCell<Option<OwnerTable<wgpu::Texture>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn insert(texture: wgpu::Texture) -> (Arc<OwnerInbox>, u64) {
+        pinned::insert(&OWNER, rune_staging::retire_texture, texture)
+    }
+
+    pub(super) fn dispose(inbox: &Arc<OwnerInbox>, id: u64, disposition: Disposition) {
+        pinned::dispose(&OWNER, rune_staging::retire_texture, inbox, id, disposition);
+    }
+
+    pub(super) fn drain_current_thread() {
+        pinned::drain_current_thread(&OWNER, rune_staging::retire_texture);
+    }
+
+    pub(super) fn clear_current_thread() {
+        pinned::clear_current_thread(&OWNER);
+    }
+}
+
+/// Drains any lock-free off-thread [`ManagedHeadTexture`] disposals targeting the current thread
+/// on `wasm32` (wait-free O(1) null check when empty; no-op on native targets).
+#[inline]
+pub fn drain_pending_head_drops() {
+    #[cfg(target_arch = "wasm32")]
+    wasm_store::drain_current_thread();
+}
+
+/// Explicitly closes and reclaims the current thread's `wasm32` [`ManagedHeadTexture`] owner
+/// table, running pending `Destroy` disposals and dropping any remaining cloned handles on this
+/// thread without waiting for Wasm TLS destructors. No-op on native targets.
+#[inline]
+pub fn clear_current_thread_head_textures() {
+    #[cfg(target_arch = "wasm32")]
+    wasm_store::clear_current_thread();
+}
+
+/// Handles `wasm32` device teardown: drains pending off-thread disposals while another live device
+/// remains on this thread, or explicitly clears the thread's owner table once the last device drops.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn on_wasm_device_teardown(has_other_live_device: bool) {
+    if has_other_live_device {
+        wasm_store::drain_current_thread();
+    } else {
+        wasm_store::clear_current_thread();
+    }
+}
+
+/// Thread-safe handle to a `wasm32` `wgpu::Texture` stored in its owning thread's `wasm_store`.
+#[cfg(target_arch = "wasm32")]
+struct WasmHeadTexture {
+    inbox: Arc<pinned::OwnerInbox>,
+    id: u64,
+    live: AtomicBool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WasmHeadTexture {
+    fn new(texture: wgpu::Texture) -> Self {
+        let (inbox, id) = wasm_store::insert(texture);
+        Self {
+            inbox,
+            id,
+            live: AtomicBool::new(true),
+        }
+    }
+
+    #[inline]
+    fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+
+    fn release(&self) {
+        if self.live.swap(false, Ordering::AcqRel) {
+            wasm_store::dispose(&self.inbox, self.id, pinned::Disposition::Destroy);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WasmHeadTexture {
+    fn drop(&mut self) {
+        if self.live.swap(false, Ordering::AcqRel) {
+            wasm_store::dispose(&self.inbox, self.id, pinned::Disposition::DropOnly);
+        }
+    }
+}
 
 /// Concrete [`GpuHeadControl`] owning a budgeted standalone head `wgpu::Texture` so the
 /// process-wide residency coordinator can transition it between `NonVolatile`, `Volatile` (Metal
 /// `MTLPurgeableState.volatile`), and `Empty`/released across windows and devices.
+///
+/// On `wasm32` (both single-threaded and `+atomics`), WebGPU/WebGL2 `wgpu::Texture` handles are
+/// `!Send + !Sync` and bound to the thread that owns the device. Storing the texture in a
+/// thread-local table backed by a lock-free per-owner disposal inbox keeps `ManagedHeadTexture`
+/// safely `Send + Sync` without `unsafe impl Send / Sync` or blocking locks, and ensures every
+/// texture destruction or drop runs strictly on its owning thread.
 pub(crate) struct ManagedHeadTexture {
-    texture: Mutex<Option<HeadTexture>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    texture: Mutex<Option<wgpu::Texture>>,
+    #[cfg(target_arch = "wasm32")]
+    texture: WasmHeadTexture,
     slot: Option<Weak<GpuResidentSlot>>,
     device_key: u64,
     supports_purgeable: bool,
 }
 
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<ManagedHeadTexture>();
+    assert_send_sync::<PinnedBudgetAtlases>();
+};
+
 impl ManagedHeadTexture {
-    pub(crate) fn new(
+    pub(crate) fn new_control(
         texture: wgpu::Texture,
         slot: Option<Weak<GpuResidentSlot>>,
         device_key: u64,
         supports_purgeable: bool,
     ) -> Arc<dyn GpuHeadControl> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let texture = Mutex::new(Some(texture));
+        #[cfg(target_arch = "wasm32")]
+        let texture = WasmHeadTexture::new(texture);
         Arc::new(Self {
-            texture: Mutex::new(Some(HeadTexture(texture))),
+            texture,
             slot,
             device_key,
             supports_purgeable,
@@ -110,6 +214,7 @@ impl ManagedHeadTexture {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl GpuHeadControl for ManagedHeadTexture {
     fn set_volatile(&self) -> bool {
         if !self.supports_purgeable {
@@ -119,7 +224,7 @@ impl GpuHeadControl for ManagedHeadTexture {
         let Some(tex) = guard.as_ref() else {
             return false;
         };
-        rune_gpu::set_texture_purgeable(&tex.0, rune_gpu::PurgeableState::Volatile).is_some()
+        rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::Volatile).is_some()
     }
 
     fn make_non_volatile(&self) -> bool {
@@ -132,7 +237,7 @@ impl GpuHeadControl for ManagedHeadTexture {
             if !self.supports_purgeable {
                 return true;
             }
-            match rune_gpu::set_texture_purgeable(&tex.0, rune_gpu::PurgeableState::NonVolatile) {
+            match rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::NonVolatile) {
                 Some(rune_gpu::PurgeableState::Empty) => {
                     evicted_tex = guard.take();
                     false
@@ -142,7 +247,7 @@ impl GpuHeadControl for ManagedHeadTexture {
             }
         };
         if let Some(tex) = evicted_tex {
-            tex.0.destroy();
+            tex.destroy();
             drop(tex);
             if let Some(slot) = self.slot.as_ref().and_then(Weak::upgrade) {
                 slot.evict_device(self.device_key);
@@ -159,16 +264,16 @@ impl GpuHeadControl for ManagedHeadTexture {
         let Some(tex) = guard.as_ref() else {
             return false;
         };
-        rune_gpu::set_texture_purgeable(&tex.0, rune_gpu::PurgeableState::Empty).is_some()
+        rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::Empty).is_some()
     }
 
     fn release(&self) {
         let tex = self.texture.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(tex) = tex {
             if self.supports_purgeable {
-                let _prev = rune_gpu::set_texture_purgeable(&tex.0, rune_gpu::PurgeableState::Empty);
+                let _prev = rune_gpu::set_texture_purgeable(&tex, rune_gpu::PurgeableState::Empty);
             }
-            tex.0.destroy();
+            tex.destroy();
             drop(tex);
         }
         if let Some(slot) = self.slot.as_ref().and_then(Weak::upgrade) {
@@ -177,18 +282,53 @@ impl GpuHeadControl for ManagedHeadTexture {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+impl GpuHeadControl for ManagedHeadTexture {
+    fn set_volatile(&self) -> bool {
+        false
+    }
+
+    fn make_non_volatile(&self) -> bool {
+        if !self.texture.is_live() {
+            return false;
+        }
+        // WebGPU/WebGL2 lack purgeable texture storage; when `supports_purgeable` is false
+        // (the normal case) the live texture remains intact, and if forced true the absent
+        // backend purgeable API maps to `None` -> `false` just like native.
+        !self.supports_purgeable
+    }
+
+    fn purge_empty_for_test(&self) -> bool {
+        false
+    }
+
+    fn release(&self) {
+        self.texture.release();
+        if let Some(slot) = self.slot.as_ref().and_then(Weak::upgrade) {
+            slot.evict_device(self.device_key);
+        }
+    }
+}
+
 impl Renderer {
     /// Adopts a device-shared GPU tail pool page in O(1) with zero UI-thread texture creation and
-    /// zero UI-thread pixel writes (#6505).
+    /// zero UI-thread pixel writes (#6505). Returns `false` when the shared tail belongs to a
+    /// different device/backend so the caller falls through cleanly to synchronous shelf/tail upload.
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn adopt_shared_tail_page(
         &mut self,
         device: &wgpu::Device,
         images: &ImageAtlas,
         index: usize,
         shared: &rune_image::SharedTailPageRef,
+        uploader_key: Option<u64>,
+        is_new_append: bool,
         dropped_or_replaced: &mut bool,
-    ) {
+    ) -> bool {
+        if uploader_key != Some(shared.device_key) {
+            return false;
+        }
         if !shared.is_live() {
             if self.unbind_image_page(index) {
                 self.layers.clear_image_version(index);
@@ -196,15 +336,15 @@ impl Renderer {
                 self.layers.bump_image_page_content(index);
                 *dropped_or_replaced = true;
             }
-            return;
+            return true;
         }
         let Ok(uploaded) = std::sync::Arc::clone(&shared.texture)
             .downcast::<crate::upload::tail_pool::UploadedTailTexture>()
         else {
-            return;
+            return false;
         };
         if uploaded.device_key != shared.device_key || uploaded.page_id != shared.tail_page_id {
-            return;
+            return false;
         }
         let kind = crate::upload::compressed::PageTexKind::SharedTail(
             shared.device_key,
@@ -215,9 +355,10 @@ impl Renderer {
                 .as_ref()
                 .is_some_and(|(t, _)| *t == uploaded.texture);
         if same_binding {
-            return;
+            return true;
         }
-        *dropped_or_replaced |= self.unbind_image_page(index);
+        let replaced = self.unbind_image_page(index);
+        *dropped_or_replaced |= replaced;
         let bind = Self::image_bind_group_mip(
             device,
             &self.bind_layout,
@@ -233,16 +374,22 @@ impl Renderer {
         self.uploads.block_images.mip_levels[index] = 0;
         self.uploads.block_images.keys[index] = None;
         self.uploads.block_images.page_kinds[index] = Some(kind);
-        self.layers.bump_image_version(index);
+        if is_new_append && !replaced {
+            self.layers.bump_image_version_preserving_uvs(index);
+        } else {
+            self.layers.bump_image_version(index);
+        }
         self.layers.sync_uploaded_image_slots(index, images);
         self.layers.invalidate_caches_for_image_page(index);
         self.layers.bump_image_page_content(index);
         #[cfg(any(test, feature = "test-hooks"))]
         crate::upload::worker::note_texture_adopted();
+        true
     }
 
     /// Uploads pending `<= 64 px` block-compressed tails into a fixed-size shared compressed
-    /// texture (or a shared RGBA8 fallback texture when the GPU lacks ASTC/BC7).
+    /// texture (or a shared RGBA8 fallback texture when the GPU lacks ASTC/BC7). Returns `true`
+    /// when a `with_gpu_only(true)` slot triggered an async reload and needs a retry on a future frame.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_block_tail_page(
         &mut self,
@@ -252,12 +399,15 @@ impl Renderer {
         index: usize,
         format: BlockFormat,
         srgb: bool,
+        is_new_append: bool,
         dropped_or_replaced: &mut bool,
-    ) {
+    ) -> bool {
+        let mut replaced = false;
         if self.uploads.block_images.keys[index].is_some()
             || self.uploads.block_images.page_kinds[index].is_some()
         {
-            *dropped_or_replaced |= self.unbind_image_page(index);
+            replaced |= self.unbind_image_page(index);
+            *dropped_or_replaced |= replaced;
         }
         let (width, height) = {
             let page = &images.pages[index];
@@ -283,6 +433,7 @@ impl Renderer {
         });
         if recreated {
             let prev = self.images[index].take();
+            replaced |= prev.is_some();
             *dropped_or_replaced |= prev.is_some();
             let texture = if native_ok {
                 Self::block_image_texture(device, target_format, width, height, 1)
@@ -304,10 +455,17 @@ impl Renderer {
             );
             self.images[index] = Some((ImageSlotTexture::Owned(texture.into()), bind));
             self.uploads.block_images.mip_levels[index] = 0;
-            self.layers.bump_image_version(index);
+            if is_new_append && !replaced {
+                self.layers.bump_image_version_preserving_uvs(index);
+            } else {
+                self.layers.bump_image_version(index);
+            }
         }
+        let force_full = recreated
+            || images.pages[index].shared_tail_ref().is_some()
+            || images.pages[index].needs_upload_retry();
         let texture = &self.images[index].as_ref().unwrap().0;
-        let uploaded = images.drain_block_tail_uploads(index, recreated, native_ok, |x, y, w, h, bytes| {
+        let uploaded = images.drain_block_tail_uploads(index, force_full, native_ok, |x, y, w, h, bytes| {
             #[cfg(any(test, feature = "test-hooks"))]
             crate::upload::worker::note_texture_write();
             let (bytes_per_row, rows_per_image) = if native_ok {
@@ -336,5 +494,10 @@ impl Renderer {
             self.layers.invalidate_caches_for_image_page(index);
             self.layers.bump_image_page_content(index);
         }
+        images.pages[index].needs_upload_retry()
     }
 }
+
+#[cfg(test)]
+#[path = "head_control_tests.rs"]
+mod tests;

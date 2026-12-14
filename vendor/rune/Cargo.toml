@@ -1,10 +1,11 @@
 # Vendored Rune framework for Serein's parallel Rune UI port.
-# Source: anomalyco/rune @ be0b669b885086a0d3000b19c61b16df40f912b8 (MIT).
+# Source: anomalyco/rune @ 6310d14246e7dc3955f74990ef5604388c18e086 (MIT).
 # This tree is the dependency closure of `rune`, `rune-edit` and
 # `rune-kit-core` (features = ["markdown"]) — see docs/rune-ui-rfc.md and
 # vendor/rune/SEREIN-PATCH.md. Upstream's own workspace (examples/, themes/,
 # www/, tools/, and the rune-cli/i18n/kit/mac/notify/perf/psychoscript/ref/
-# register crates) is not vendored; add crates here when the port needs them.
+# register/update crates) is not vendored; add crates here when the port
+# needs them.
 # The five patched forks (winit, wgpu-hal, naga, sctk-adwaita, parley_engine)
 # live under vendor/ inside this tree and are wired as path dependencies
 # below; the patched AccessKit adapters and tiny-skia-path are already path
@@ -32,6 +33,7 @@ members = [
     "crates/rune-present",
     "crates/rune-preview",
     "crates/rune-render",
+    "crates/rune-speech",
     "crates/rune-spell",
     "crates/rune-staging",
     "crates/rune-taffy",
@@ -78,6 +80,7 @@ rune-headless = { path = "crates/rune-headless" }
 rune-highlights = { path = "crates/rune-highlights" }
 rune-image = { path = "crates/rune-image", default-features = false }
 rune-kit-core = { path = "crates/rune-kit-core", default-features = false }
+rune-kit = { path = "crates/rune-kit", default-features = false }
 rune-media = { path = "crates/rune-media", default-features = false }
 rune-mermaid = { path = "crates/rune-mermaid" }
 rune-justify = { path = "crates/rune-justify" }
@@ -86,6 +89,7 @@ rune-paint = { path = "crates/rune-paint" }
 rune-present = { path = "crates/rune-present" }
 rune-preview = { path = "crates/rune-preview" }
 rune-render = { path = "crates/rune-render", default-features = false }
+rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-staging = { path = "crates/rune-staging" }
 rune-taffy = { path = "crates/rune-taffy" }
@@ -120,7 +124,7 @@ resvg = { version = "0.50", default-features = false }
 rustc-hash = "2"
 serde = "1"
 serde_json = "1"
-skrifa = "0.44"
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 taffy = { version = "0.15", default-features = false }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 unicode-segmentation = "1.13"

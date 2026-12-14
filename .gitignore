@@ -7,3 +7,9 @@
 .DS_Store
 node_modules/
 __pycache__/
+# Standalone Rune workspace build dirs (own target, own resolution).
+/tools/rune-shell/target/
+/tools/rune-spikes/target/
+# The spikes regenerate their lockfile on demand; only the shell's lockfile
+# is tracked (it pins the wasmi family, journal J18).
+/tools/rune-spikes/Cargo.lock

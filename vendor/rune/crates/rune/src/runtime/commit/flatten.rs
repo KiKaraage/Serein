@@ -63,16 +63,38 @@ fn flatten_node<E: FlattenEl>(
     } = at;
     let scale = t.scale;
     let el_ref = el.as_el();
-    if parent_sx.is_none()
+    let sx_eligible = el_ref.cold.list_disc.is_none()
+        && el_ref.vis.pixels.is_none()
+        && el_ref.cold.live.is_empty();
+    let can_memo_sx = parent_sx.is_none() || sx_eligible;
+    let sx_expect = sx_eligible.then(|| match parent_sx {
+        None => memo_reuse::ScrollXRootExpect::from_style(&el_ref.style),
+        Some(sx) => {
+            let mut st = el_ref.style.clone();
+            apply_scroll_x_child(&mut st, sx);
+            memo_reuse::ScrollXRootExpect::from_style(&st)
+        }
+    });
+    if can_memo_sx
         && let Some((slot, dirty)) = memo_reuse::try_reuse_memo(
-            el_ref, parent, t.path_buf, index, motion, in_row, scale, t.taffy, t.nodes, t.memo_ctx,
+            el_ref,
+            parent,
+            t.path_buf,
+            index,
+            motion,
+            in_row,
+            scale,
+            sx_expect,
+            t.taffy,
+            t.nodes,
+            t.memo_ctx,
         )
     {
         return (slot, dirty);
     }
     if let crate::el::VirtualFlat::Reuse(list_id) = el_ref.cold.virtual_flat {
-        if parent_sx.is_none()
-            && let Some(slot) = memo_reuse::try_reuse_virtual_list(
+        if can_memo_sx
+            && let Some((slot, dirty)) = memo_reuse::try_reuse_virtual_list(
                 el_ref,
                 list_id.get(),
                 parent,
@@ -81,19 +103,20 @@ fn flatten_node<E: FlattenEl>(
                 motion,
                 in_row,
                 scale,
+                sx_expect,
                 t.taffy,
                 t.nodes,
                 t.memo_ctx,
             )
         {
-            return (slot, false);
+            return (slot, dirty);
         }
         t.memo_ctx.missed_virtual_memo = true;
     }
     if el_ref.flags.has(ElFlags::HAS_VIRTUAL) && el_ref.cold.has_memo() {
         t.memo_ctx.missed_virtual_memo = true;
     }
-    let (record_built, record_list) = if parent_sx.is_none() {
+    let (record_built, record_list) = if can_memo_sx {
         let built_pair = el_ref
             .memo_built()
             .filter(|b| b.reusable && memo_reuse::same_root_el(el_ref, b, false))
@@ -169,6 +192,7 @@ fn flatten_node<E: FlattenEl>(
         in_row
     };
     let animated_changes = el_ref.cold.animated_changes;
+    let width_leads = el_ref.cold.width_leads;
     let instant_changes = flags.has(ElFlags::INSTANT_CHANGES)
         || ((portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_changes)
             || parent.is_some_and(|p| t.nodes[p].instant_changes()))
@@ -273,6 +297,9 @@ fn flatten_node<E: FlattenEl>(
     if t.memo_ctx.foreground.is_some() {
         let (text_m, vis_m) = el.text_and_vis_mut(&mut s);
         take_foreground(text_m, input.as_deref_mut(), vis_m, t.memo_ctx.foreground);
+    }
+    if let Some(link) = el.vis(&s).cold.get().and_then(|v| v.shape_builder.as_ref()).and_then(|b| b.mount_link()) {
+        el.vis_mut(&mut s).cold_mut().shape_builder = Some(link);
     }
     if el.vis(&s).border_layout {
         let (style, vis) = el.style_mut_and_vis(&mut s);
@@ -502,10 +529,7 @@ fn flatten_node<E: FlattenEl>(
     };
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);
-    node_flags.set(
-        types::NodeFlags::WIDTH_LEADS,
-        flags.has(ElFlags::WIDTH_LEADS),
-    );
+    node_flags.set(types::NodeFlags::WIDTH_LEADS, width_leads);
     node_flags.set(types::NodeFlags::INSTANT_CHANGES, instant_changes);
     node_flags.set(types::NodeFlags::ANIMATED_CHANGES, animated_changes);
     node_flags.set(types::NodeFlags::INSTANT_ENTRANCES, instant_entrances);
@@ -615,12 +639,16 @@ fn flatten_node<E: FlattenEl>(
     } else {
         t.path_buf.truncate(prev_len);
     }
+    let force_measure_dirty = secure_measure
+        || t.nodes[me]
+            .text_spec()
+            .is_some_and(inline::has_auto_line_widgets);
     let (slot, dirty) = t.taffy.sync_node(
         id.0,
         me as u32,
         style.into_owned(),
         measure,
-        secure_measure,
+        force_measure_dirty,
         child_mark,
         children_dirty,
     );

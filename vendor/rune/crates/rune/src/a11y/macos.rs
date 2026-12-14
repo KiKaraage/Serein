@@ -12,6 +12,20 @@ pub(crate) fn install_app_accessibility() {
     app::install();
 }
 
+/// Whether macOS reports an active system assistive client (`NSWorkspace` VoiceOver or Switch
+/// Control) or already-active app-level `AXManualAccessibility` / `AXEnhancedUserInterface`.
+#[cfg(all(feature = "accessibility", target_os = "macos"))]
+pub(crate) fn assistive_client_active() -> bool {
+    app::workspace_at_active() || app::app_ax_active()
+}
+
+/// Whether macOS reports an active screen reader (`NSWorkspace` VoiceOver or Switch Control, or
+/// `AXEnhancedUserInterface`). Returns `false` when only `AXManualAccessibility` is set.
+#[cfg(all(feature = "accessibility", target_os = "macos"))]
+pub(crate) fn screen_reader_active() -> bool {
+    app::workspace_at_active() || app::enhanced_ui_active()
+}
+
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
 #[allow(unsafe_code)]
 mod native {

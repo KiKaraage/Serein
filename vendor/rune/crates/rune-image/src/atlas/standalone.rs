@@ -79,25 +79,29 @@ impl ImageAtlas {
 
     /// Defers a non-resident standalone image upload to a live off-UI-thread worker when possible.
     pub(super) fn defer_standalone_upload(
-        &self,
+        &mut self,
         pixels: &Pixels,
         generation: u64,
         pre_uploaded: &mut bool,
     ) -> bool {
-        if *pre_uploaded
-            || self.backing != Backing::Gpu
-            || self.has_uploaded_standalone_sibling(pixels.id, generation)
-        {
+        if *pre_uploaded || self.backing != Backing::Gpu {
             return false;
         }
         let Some(device_key) = self.gpu_device_key else {
             return false;
         };
-        if !crate::gpu_upload::has_live_uploader(device_key)
-            || !crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key)
+        if !crate::gpu_upload::has_live_uploader(device_key) {
+            return false;
+        }
+        if pixels.image_state().is_none()
+            && self.has_uploaded_standalone_sibling(pixels.id, generation)
         {
             return false;
         }
+        if !crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key) {
+            return false;
+        }
+        self.drop_head_slots_for_source(pixels.id);
         if pixels
             .gpu_slot()
             .is_some_and(|g| g.get_handle(device_key, generation).is_some())
@@ -121,6 +125,7 @@ impl ImageAtlas {
         generation: u64,
         gpu_alloc_id: u64,
         gamut: ColorGamut,
+        opaque: bool,
         data: Option<FrameData>,
         pre_uploaded: bool,
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
@@ -197,10 +202,7 @@ impl ImageAtlas {
             slot.frame = 0;
             slot.gamut = gamut;
             slot.static_rgba = false;
-            #[cfg(debug_assertions)]
-            {
-                self.copies += 1;
-            }
+            self.copies += 1;
             let page = &mut self.pages[page_idx];
             if !page.data().is_empty() {
                 page.drop_cpu_data();
@@ -212,9 +214,11 @@ impl ImageAtlas {
                 page.full_upload = false;
                 page.dirty = None;
                 page.gpu_uploaded = true;
+                page.pending_adopt = true;
                 page.pending.clear();
             } else if let Some(data) = data {
                 page.full_upload = true;
+                page.pending_adopt = false;
                 page.queue_pending(PendingWrite {
                     x: 0,
                     y: 0,
@@ -226,6 +230,7 @@ impl ImageAtlas {
                     slot_h: mh,
                     level,
                     frame: 0,
+                    disjoint: false,
                     data: PendingData::Frame(data),
                 });
                 page.mark_dirty_rows(0, mh);
@@ -238,6 +243,7 @@ impl ImageAtlas {
             premultiplied: true,
             gamut,
             linear: false,
+            opaque,
         };
         let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id, limit, placed });
         self.sync_gauge();
@@ -275,6 +281,7 @@ impl ImageAtlas {
                 premultiplied: true,
                 gamut,
                 linear: false,
+                opaque: handle.meta.opaque,
             };
             let held = Some(Held { id: pixels.id, level, generation, gpu_alloc_id: 0, limit, placed });
             self.sync_gauge();
@@ -292,6 +299,7 @@ impl ImageAtlas {
                 generation,
                 0,
                 gamut,
+                handle.meta.opaque,
                 None,
                 true,
             );
@@ -312,10 +320,9 @@ impl ImageAtlas {
         let page = self.pages.get(index)?;
         let generation = if let Some(meta) = page.standalone_meta() {
             meta.generation
-        } else if let Some(meta) = page.block_meta() {
-            meta.generation
         } else {
-            return None;
+            let meta = page.block_meta()?;
+            meta.generation
         };
         let inner = page.source_live.as_ref()?.upgrade()?;
         inner.gpu_slot()?.get_handle(device_key, generation)
@@ -362,6 +369,7 @@ impl ImageAtlas {
             page.full_upload = false;
             page.resized = false;
             page.gpu_uploaded = true;
+            page.pending_adopt = false;
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
@@ -389,6 +397,7 @@ impl ImageAtlas {
             page.full_upload = false;
             page.resized = false;
             page.gpu_uploaded = true;
+            page.pending_adopt = false;
             page.dirty_rects.clear();
             page.dirty_overflow = false;
         }

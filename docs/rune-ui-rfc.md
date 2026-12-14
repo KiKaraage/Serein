@@ -1231,3 +1231,72 @@ all 7 spikes green (J19). `cargo xtask check` (full fmt + clippy + test
 matrix) was **not** run locally — the Rust tree is upstream's CI-green
 merge plus our excluded-workspace port code, but run it before any
 push/PR. Nothing pushed (local-only per Q12 and the working agreements).
+
+### J21 — 2026-12-14: Flatpak shipping decision — Rune shell replaces the egui app under the same app-id
+
+**Correction to J20's framing.** The J20 bundle (`Serein-linux.flatpak`,
+55 MB, uploaded to storage.to as user education copy) is the **shipped
+egui app** at upstream `563203da`, not the Rune UI. Verified inside the
+installed bundle: `/app/bin/` holds only `serein`; that binary carries
+136 `egui` strings and `crates/ui/src/` panic paths, zero `rune-shell`
+strings and zero `vendor/rune/` paths. How it happened: the manifest's
+module builds `cargo xtask package --format dir` → `-p serein`
+(`apps/desktop` → egui `ui`), and `tools/rune-shell` was never wired
+into packaging (J15 deferred it). J20's "Flatpak output" wording
+obscured that; this entry supersedes it. The bundle is a valid upstream
+build but it proves nothing about the port — do not mistake it for the
+Rune app (its last-side verification method is recorded below).
+
+**Decision (owner, 2026-12-14): same app-id, overwrite the shipped app.**
+The Rune Flatpak ships as **`cz.viceverse.serein`**, replacing the egui
+build for installs/updates under that id. Consequences, accepted by the
+owner as the packaging direction for the port:
+
+- **One app, one id, one install home.** `~/.var/app/cz.viceverse.serein`
+  (caches, preferences, PulseAudio cookie, keyring-backed sessions) is
+  shared: an installing user keeps their data dir, and `flatpak update`
+  swaps the binary under them. Data formats on disk are the shipped
+  `local-store`/platform ones the shell already consumes read-only in
+  demo mode — but the shell's local-session story is not yet at parity
+  (no credential store, no transport, no login; see J14), so overwrite
+  installs must wait until the shell can actually sign in, or must carry
+  the proven fallback (native login window present on the same id
+  before any user-facing overwrite).
+- **Command/binary name.** `command: "serein"` stays; the Rune binary is
+  staged as `/app/bin/serein` (rename at package time, `tools/rune-shell`
+  keeps its crate name). Desktop entry, icon, activatable services and
+  the `serein` launch path are unchanged for users.
+- **Manifest shape.** A dedicated Rune module replaces the `serein`
+  module's build-commands: offline `cargo build --release --locked`
+  inside `tools/rune-shell` (its path deps into `vendor/rune/` +
+  `crates/*` are tracked-tree copies, proven in J15), staged to
+  `/app/bin/serein`, reusing the existing GNOME 51 runtime, finish-args
+  (incl. the `--filesystem=xdg-config/pulse:ro` line upstream added),
+  metainfo install, and the GStreamer `ximagesrc` module. `build.py`
+  needs a shell-graph vendor step in addition to the shipped one (the
+  shell lockfile is tracked and pins the wasmi family, J18) — or a
+  Rune-specific prepare path; either way `--prepare-only` must still
+  produce a fully offline-capable tree. The shipped `-p serein`
+  build-commands remain in git history (`f2242b32` merge) for revert.
+- **Updates.** The hosted OSTree repo / `.flatpakref` flow is unchanged;
+  a Rune bundle pushed under `master` replaces the egui one for every
+  subscriber at next update. That is the owner's stated intent and is
+  why this is recorded before any manifest edit: downstream users get
+  the Rune UI by updating, with no re-install step.
+- **Revert.** Rebuilding the egui manifest from `f2242b32..` history
+  restores the shipped app under the same id; the data dir survives
+  either direction (formats unchanged).
+
+**Verification (how to tell a Rune bundle from an egui one).** Inside
+the sandbox: `ls /app/bin` shows the staged `serein`; `file`/`strings`
+on it shows `Serein (Rune shell)` window titles and `vendor/rune/crates/`
+debuginfo paths, and **zero** `egui` strings / `crates/ui/src/` paths.
+From the host: `flatpak run --command=sh cz.viceverse.serein -c
+'grep -a -c Rune /app/bin/serein'` ≥ 1, and launching shows the Rune
+shell (narrow-responsive, swift-dark Discord-like chrome per RFC §10 —
+visibly different from the egui desktop, formatting-only differences
+are expected; identical behaviour is the egui build by definition).
+
+**Status:** decision recorded; manifest wiring + build is the next
+milestone step. Nothing in `packaging/flatpak/` changes until that step
+lands, so the J20 build remains reproducible as the egui baseline.

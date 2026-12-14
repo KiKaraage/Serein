@@ -252,10 +252,30 @@ account-menu-label-4-hours = 4 hours
 account-menu-label-don-t-clear = Don't clear
 # Context: label
 account-menu-label-today = Today
+# Context: expire_own_status
+account-menu-presence-dnd-ended = Do Not Disturb ended
+# Context: presence_menu
+account-menu-presence-duration-1-hour = For 1 Hour
+# Context: presence_menu
+account-menu-presence-duration-15-minutes = For 15 Minutes
+# Context: presence_menu
+account-menu-presence-duration-24-hours = For 24 Hours
+# Context: presence_menu
+account-menu-presence-duration-3-days = For 3 Days
+# Context: presence_menu
+account-menu-presence-duration-8-hours = For 8 Hours
+# Context: presence_menu
+account-menu-presence-duration-forever = Forever
 # Context: presence_menu
 account-menu-presence-menu-you-will-appear-offline = You will appear offline
 # Context: presence_menu
 account-menu-presence-menu-you-will-not-receive-desktop-notifications = You will not receive desktop notifications
+# Context: presence_menu
+account-menu-presence-until = Until { $time }
+# Context: presence_menu
+account-menu-presence-until-tomorrow = Until tomorrow at { $time }
+# Context: presence_menu
+account-menu-presence-until-date = Until { $date } at { $time }
 # Context: account_status_row
 account-menu-status-invisible = Invisible
 
@@ -300,7 +320,7 @@ archives-thread-card-started-by = Started by
 # Context: download_button
 attachments-download-button-a-download-is-already-active = A download is already active
 # Context: download_button
-attachments-download-button-choose-where-to-save-this-file-up-to-100-mib = Choose where to save this file · up to 100 MiB
+attachments-download-button-choose-where-to-save-this-file-up-to-1-gib = Choose where to save this file · up to 1 GiB
 # Context: download_button
 attachments-download-button-download = Download
 # Context: download_button
@@ -327,6 +347,7 @@ attachments-open-original-open-original = Open original…
 attachments-mark-spoiler = Mark attachment as spoiler
 attachments-remove-spoiler = Remove attachment spoiler
 attachments-spoiler-label = Spoiler
+attachments-reveal-spoiler-hint = Click to reveal spoiler
 attachments-pending-card-remove-attachment = Remove attachment
 # Context: pending_viewer
 attachments-pending-viewer-full-size-unavailable = Full-size preview unavailable
@@ -410,7 +431,7 @@ categories-paint-shelf-rule-media-loaded-posts = Media · loaded posts
 # Context: paint_shelf_rule
 categories-paint-shelf-rule-server-voice-channel = Server voice channel
 # Context: paint_shelf_rule
-categories-paint-shelf-rule-stage-channel-not-implemented = Stage channel · not implemented
+categories-paint-shelf-rule-stage-channel = Stage channel
 # Context: paint_shelf_rule
 categories-paint-shelf-rule-text-channel = Text channel
 # Context: paint_shelf_rule
@@ -950,6 +971,8 @@ emoji-picker-show-insert-an-emoji = Insert an emoji
 emoji-picker-show-reaction-add-reaction = Add reaction
 # Context: show
 emoji-picker-show-send-a-gif = Send a GIF
+# Context: show
+emoji-picker-show-send-a-sticker = Send a sticker
 # Context: unicode_button_with
 emoji-picker-unicode-button-with-choose-emoji = Choose emoji
 # Context: unicode_button_with
@@ -1188,7 +1211,7 @@ forum-archive-footer-older-archived-posts = Older archived posts
 # Context: archive_footer
 forum-archive-footer-retry = Retry
 # Context: composer
-forum-composer-add-images-or-files-up-to-10-files-and-500 = Add images or files. Up to 10 files and 500 MB total; account limits may be lower.
+forum-composer-add-images-or-files-up-to-10-files-and-1-gb = Add images or files. Up to 10 files and 1 GB total; account limits may be lower.
 # Context: composer
 forum-composer-add-images-to-this-post = Add images to this post
 # Context: composer
@@ -1718,7 +1741,7 @@ lib-ime-updates-text-cancel-edit = Cancel edit
 # Context: ime_updates_text
 lib-ime-updates-text-cancel-reply = Cancel reply
 # Context: ime_updates_text
-lib-ime-updates-text-choose-drop-or-paste-files-ctrl-cmd-option-v-up = Choose, drop, or paste files (Ctrl/Cmd/Option+V). Up to 10 files and 500 MB total; account limits may be lower. Send starts the upload.
+lib-ime-updates-text-choose-drop-or-paste-files-ctrl-cmd-option-v-up = Choose, drop, or paste files (Ctrl/Cmd/Option+V). Up to 10 files and 1 GB total; account limits may be lower. Send starts the upload.
 # Context: ime_updates_text
 lib-ime-updates-text-clear-this-draft = Clear this draft
 # Context: ime_updates_text
@@ -1752,7 +1775,7 @@ lib-ime-updates-text-sending-messages-is-unavailable-in-this-conversation-your-d
 # Context: ime_updates_text
 lib-ime-updates-text-the-original-message-was-deleted = The original message was deleted
 # Context: ime_updates_text
-lib-ime-updates-text-up-to-10-files-500-mb-max-account-limit-applies = Up to 10 files · 500 MB max · Account limit applies
+lib-ime-updates-text-up-to-10-files-1-gb-max-account-limit-applies = Up to 10 files · 1 GB max · Account limit applies
 # Context: ime_updates_text
 lib-ime-updates-text-view-original = View original
 # Context: ime_updates_text
@@ -2064,6 +2087,8 @@ post-menu-context-delete-thread = Delete Thread
 # Context: context
 post-menu-context-edit-post = Edit Post
 # Context: context
+post-menu-context-edit-tags = Edit Tags
+# Context: context
 post-menu-context-edit-thread = Edit Thread
 # Context: context
 post-menu-context-favorites-are-saved-on-this-device = Favorites are saved on this device.
@@ -2369,6 +2394,8 @@ reading-chat-reading-settings-hide-image-and-gif-links = Hide image and GIF link
 # Context: chat_reading_settings
 reading-chat-reading-settings-hide-standalone-links-when-their-image-or-gif-preview-is = Hide standalone links when their image or GIF preview is shown.
 # Context: chat_reading_settings
+reading-chat-reading-settings-blur-spoiler-media = Blur spoiler media
+reading-chat-reading-settings-blur-spoiler-media-description = Show spoilered images and videos as blurred previews instead of a reveal button.
 reading-chat-reading-settings-hide-blocked-messages = Hide blocked users' messages
 # Context: chat_reading_settings
 reading-chat-reading-settings-hide-blocked-messages-description = Blocked users' messages fold into a "Blocked Messages" row by default. Turn this on to remove those rows entirely on this device. Messages stay on Discord, and unread/read state does not change.
@@ -2397,11 +2424,15 @@ reading-chat-reading-settings-show-server-tags-hidden-everywhere = Off because A
 # Context: chat_reading_settings
 reading-chat-reading-settings-smooth-scrolling = Smooth scrolling
 # Context: chat_reading_settings
+reading-chat-reading-settings-middle-click-scrolling = Middle-click scrolling
+# Context: chat_reading_settings
+reading-chat-reading-settings-middle-click-scrolling-description = Press the mouse wheel, then move the pointer to scroll. When off, middle-click pastes selected text on Linux, unless a shortcut uses the middle button.
+# Context: chat_reading_settings
 reading-chat-reading-settings-compact-message-spacing = Compact messages
 # Context: chat_reading_settings
 reading-chat-reading-settings-tighter-gaps-between-message-groups = Show names beside messages without avatars, with tighter message and divider spacing.
 # Context: chat_reading_settings
-reading-chat-reading-settings-visible-chat-gifs-play-automatically = Visible chat GIFs play automatically.
+reading-chat-reading-settings-visible-chat-gifs-play-automatically = Visible chat GIFs play automatically. When off, a GIF plays while you hover over it or open it.
 # Context: layout_settings
 reading-layout-settings-channel-and-conversation-list-width-in-wide-windows = Channel and conversation list width in wide windows.
 # Context: layout_settings
@@ -2412,6 +2443,10 @@ reading-layout-settings-keep-the-member-list-open-in-direct-messages = Keep the 
 reading-layout-settings-layout = Layout
 # Context: layout_settings
 reading-layout-settings-reset-layout = Reset layout
+# Context: layout_settings
+reading-layout-settings-server-icons-left-of-the-channel-list = The column of server icons left of the channel list. The Toggle Server List shortcut also switches it.
+# Context: layout_settings
+reading-layout-settings-show-server-list = Show server list
 # Context: layout_settings
 reading-layout-settings-show-people-in-servers = Show People in servers
 # Context: layout_settings
@@ -2462,6 +2497,8 @@ screen-show-cancel = Cancel
 screen-show-choose-what-people-in-this-call-can-see = Choose what people in this call can see.
 # Context: show
 screen-show-share-screen = Share Screen
+screen-live-stream-settings = Stream Settings
+screen-live-apply = Apply
 # Context: show
 screen-show-share-your-screen = Share your screen
 # Context: source_list
@@ -4074,6 +4111,16 @@ timeline-message-actions-create-thread = Create Thread…
 # Context: message_actions
 timeline-message-actions-delete-message = Delete message…
 # Context: message_actions
+timeline-message-actions-remove-all-embeds = Remove all embeds
+# Context: message_actions
+timeline-message-actions-remove-embeds-title = Are you sure?
+# Context: message_actions
+timeline-message-actions-remove-embeds-body = This will remove all embeds on this message for everyone.
+# Context: message_actions
+timeline-message-actions-remove-embeds-shift-note = Hold Shift when clearing embeds to skip this confirmation.
+# Context: message_actions
+timeline-message-actions-remove-embeds-unavailable = Removing embeds is unavailable.
+# Context: message_actions
 timeline-message-actions-edit-message = Edit message
 # Context: message_actions
 timeline-message-actions-extensions = Extensions
@@ -4242,7 +4289,7 @@ updates-update-settings-the-log-folder-could-not-be-written = The log folder cou
 # Context: update_settings
 updates-update-settings-timings-stages-and-failures-in-one-local-file-no-account-channel-or = Timings, stages and failures in one local log file. Account, channel, message and credential data are never written, and nothing is uploaded.
 # Context: update_log
-updates-update-log = Update log
+updates-update-log-in-this-update = In this update
 # Context: update_settings
 updates-update-settings-update-checks-are-disabled-in-debug-builds = Update checks are disabled in debug builds.
 
@@ -4255,6 +4302,7 @@ user-menu-contents-add-note = Add Note
 user-menu-contents-block = Block
 # Context: contents
 user-menu-contents-close-dm = Close DM
+user-menu-contents-remove-from-group = Remove From Group
 # Context: contents
 user-menu-contents-edit-friend-nickname = Edit Friend Nickname
 # Context: contents
@@ -5475,6 +5523,80 @@ timeline-folded-messages-hide =
        *[other] Hide messages
     }
 
+## crates/ui/src/voice.rs (stage)
+# Context: stage
+stage-live-badge = LIVE
+# Context: stage
+stage-no-active-instance = No active Stage topic
+# Context: stage
+stage-topic-placeholder = What is this Stage about?
+# Context: stage
+stage-start = Start Stage
+# Context: stage
+stage-edit-topic = Edit topic
+# Context: stage
+stage-save-topic = Save
+# Context: stage
+stage-end = End Stage
+# Context: stage
+stage-confirm-end = Confirm end
+# Context: stage
+stage-cancel = Cancel
+# Context: stage
+stage-join = Join Stage
+# Context: stage
+stage-join-hint = Join Stage to listen. Raise your hand to request to speak.
+# Context: stage
+stage-speakers-count = Speakers · { $count }
+# Context: stage
+stage-requests-count = Requests to speak · { $count }
+# Context: stage
+stage-audience-count = Audience · { $count }
+# Context: stage
+stage-no-speakers = No speakers on stage yet
+# Context: stage
+stage-no-audience = No listeners in the audience yet
+# Context: stage
+stage-raise-hand = Raise hand
+# Context: stage
+stage-lower-hand = Lower hand
+# Context: stage
+stage-speak-on-stage = Speak on Stage
+# Context: stage
+stage-move-to-audience = Move to audience
+# Context: stage
+stage-invite-to-speak = Invite to speak
+# Context: stage
+stage-dismiss-request = Dismiss
+# Context: stage
+stage-leave-quietly = Leave quietly
+# Context: stage
+stage-requested-badge = Hand raised
+# Context: stage
+stage-view-channel = View Stage channel
+# Context: stage
+stage-invited-badge = Invited to speak
+# Context: stage
+stage-accept-invite = Accept & Speak
+# Context: stage
+stage-decline-invite = Decline
+# Context: stage
+stage-audience-more = +{ $count } more
+
+guild-tag-loading = Loading server info…
+guild-tag-open-server = Open server
+guild-tag-retry = Retry
+guild-tag-online = { $count } online
+guild-tag-members = Members: { $count }
+guild-tag-close = Close server info
+guild-tag-click-hint = Click to view server info
+guild-tag-error-unavailable = Server info is unavailable for this tag.
+guild-tag-error-disconnected = Server info is unavailable while disconnected.
+guild-tag-error-invalid = Server info response was invalid or too large.
+guild-tag-error-capacity = Server info request or response exceeded safe capacity.
+guild-tag-error-forbidden = Permission denied.
+guild-tag-error-rate-limited = Rate limited. Wait a moment and try again.
+guild-tag-error-network = Connection failed.
 # Rune shell navigation (docs/rune-ui-rfc.md milestone 4).
 rune-nav-servers = Servers
 rune-nav-chat = Chat

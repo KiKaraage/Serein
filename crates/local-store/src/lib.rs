@@ -97,6 +97,7 @@ pub struct AppPreferences {
 	pub show_hidden_channels: bool,
 	pub text_sizes: model::TextSizes,
 	/// Keep custom emoji that need Nitro out of suggestions and lock them in the picker.
+	/// On by default for new or unset preferences; an explicitly saved value is kept.
 	pub hide_nitro_emojis: bool,
 	/// Device-local opt-in; older saved preferences deserialize with conversion off.
 	pub convert_emoticons: bool,
@@ -106,6 +107,8 @@ pub struct AppPreferences {
 	pub hide_ignored_messages: bool,
 	/// Leave server tags out of message headers; older preferences keep them shown.
 	pub hide_chat_server_tags: bool,
+	/// How concealed spoiler images and videos appear in chat; older preferences use blurred previews.
+	pub spoiler_media_style: model::SpoilerMediaStyle,
 	/// Request a conversation's page while the pointer rests on it. Off unless the owner turns
 	/// it on: the official client makes no such requests. A saved value is kept as it is.
 	pub preload_on_hover: bool,
@@ -119,6 +122,9 @@ pub struct AppPreferences {
 	/// Linux: replace the system title bar with Serein's own GTK 4 style header bar.
 	/// On by default, including for saved preferences from before the setting existed.
 	pub custom_title_bar: bool,
+	/// Show the server icon column. On by default, including for saved preferences from
+	/// before the setting existed.
+	pub show_server_list: bool,
 	pub primary_color: Option<[u8; 3]>,
 	pub transparency_blur: bool,
 	pub transparency: u8,
@@ -190,17 +196,19 @@ impl Default for AppPreferences {
 			notification_options: Default::default(),
 			show_hidden_channels: false,
 			text_sizes: model::TextSizes::default(),
-			hide_nitro_emojis: false,
+			hide_nitro_emojis: true,
 			convert_emoticons: false,
 			hide_blocked_messages: false,
 			hide_ignored_messages: false,
 			hide_chat_server_tags: false,
+			spoiler_media_style: model::SpoilerMediaStyle::default(),
 			preload_on_hover: false,
 			auto_idle: true,
 			hide_title_bar: false,
 			message_requests_collapsed: false,
 			hide_window_decorations: false,
 			custom_title_bar: true,
+			show_server_list: true,
 			primary_color: None,
 			transparency_blur: false,
 			transparency: 15,
@@ -743,6 +751,13 @@ impl LocalStore {
 		if !has_double_click_enabled {
 			transaction.execute_batch("ALTER TABLE reading_preferences ADD COLUMN double_click_reaction_enabled INTEGER NOT NULL DEFAULT 0 CHECK(typeof(double_click_reaction_enabled)='integer' AND double_click_reaction_enabled IN (0,1));")?;
 		}
+		let has_middle_click_autoscroll: bool = transaction.query_row(
+			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('reading_preferences') WHERE name='middle_click_autoscroll')", [], |row| row.get(0),
+		)?;
+		if !has_middle_click_autoscroll {
+			// Saved settings predate the choice and keep this platform's default.
+			transaction.execute_batch(&format!("ALTER TABLE reading_preferences ADD COLUMN middle_click_autoscroll INTEGER NOT NULL DEFAULT {} CHECK(typeof(middle_click_autoscroll)='integer' AND middle_click_autoscroll IN (0,1));", u8::from(ReadingPreferences::MIDDLE_CLICK_AUTOSCROLL_DEFAULT)))?;
+		}
 		let has_author_roles: bool = transaction.query_row(
 			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='author_roles')",
 			[],
@@ -892,7 +907,7 @@ impl LocalStore {
 		let stored = self
 			.0
 			.query_row(
-				"SELECT zoom_percent,sidebar_width,show_members,animate_gifs,hide_media_links,confirm_external_links,smooth_scrolling,scroll_speed_percent,show_members_dms,compact_messages,double_click_reaction,double_click_reaction_enabled FROM reading_preferences WHERE singleton=1",
+				"SELECT zoom_percent,sidebar_width,show_members,animate_gifs,hide_media_links,confirm_external_links,smooth_scrolling,scroll_speed_percent,show_members_dms,compact_messages,double_click_reaction,double_click_reaction_enabled,middle_click_autoscroll FROM reading_preferences WHERE singleton=1",
 				[],
 				|row| {
 					Ok(match (
@@ -908,6 +923,7 @@ impl LocalStore {
 						row.get_ref(9)?,
 						row.get_ref(10)?,
 						row.get_ref(11)?,
+						row.get_ref(12)?,
 					) {
 						(
 							ValueRef::Integer(zoom @ 50..=150),
@@ -922,6 +938,7 @@ impl LocalStore {
 							ValueRef::Integer(compact_messages @ 0..=1),
 							ValueRef::Integer(double_click_reaction @ 0..=5),
 							ValueRef::Integer(double_click_enabled @ 0..=1),
+							ValueRef::Integer(middle_click_autoscroll @ 0..=1),
 						) => Some(ReadingPreferences {
 							zoom_percent: zoom as u16,
 							sidebar_width: width as u16,
@@ -935,6 +952,7 @@ impl LocalStore {
 							confirm_external_links: confirm_external_links == 1,
 							smooth_scrolling: smooth_scrolling == 1,
 							scroll_speed_percent: scroll_speed_percent as u16,
+							middle_click_autoscroll: middle_click_autoscroll == 1,
 						}),
 						_ => None,
 					})
@@ -956,10 +974,10 @@ impl LocalStore {
 			self.0
 				.execute("DELETE FROM reading_preferences WHERE singleton=1", [])?;
 		} else {
-			self.0.execute("INSERT INTO reading_preferences(singleton,zoom_percent,sidebar_width,show_members,animate_gifs,hide_media_links,confirm_external_links,smooth_scrolling,scroll_speed_percent,show_members_dms,compact_messages,double_click_reaction,double_click_reaction_enabled)
-				VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(singleton) DO UPDATE SET
-				zoom_percent=excluded.zoom_percent,sidebar_width=excluded.sidebar_width,show_members=excluded.show_members,animate_gifs=excluded.animate_gifs,hide_media_links=excluded.hide_media_links,confirm_external_links=excluded.confirm_external_links,smooth_scrolling=excluded.smooth_scrolling,scroll_speed_percent=excluded.scroll_speed_percent,show_members_dms=excluded.show_members_dms,compact_messages=excluded.compact_messages,double_click_reaction=excluded.double_click_reaction,double_click_reaction_enabled=excluded.double_click_reaction_enabled",
-				params![preferences.zoom_percent, preferences.sidebar_width, preferences.show_members, preferences.animate_gifs, preferences.hide_media_links, preferences.confirm_external_links, preferences.smooth_scrolling, preferences.scroll_speed_percent, preferences.show_members_dms, preferences.compact_messages, preferences.double_click_reaction, preferences.double_click_reaction_enabled])?;
+			self.0.execute("INSERT INTO reading_preferences(singleton,zoom_percent,sidebar_width,show_members,animate_gifs,hide_media_links,confirm_external_links,smooth_scrolling,scroll_speed_percent,show_members_dms,compact_messages,double_click_reaction,double_click_reaction_enabled,middle_click_autoscroll)
+				VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(singleton) DO UPDATE SET
+				zoom_percent=excluded.zoom_percent,sidebar_width=excluded.sidebar_width,show_members=excluded.show_members,animate_gifs=excluded.animate_gifs,hide_media_links=excluded.hide_media_links,confirm_external_links=excluded.confirm_external_links,smooth_scrolling=excluded.smooth_scrolling,scroll_speed_percent=excluded.scroll_speed_percent,show_members_dms=excluded.show_members_dms,compact_messages=excluded.compact_messages,double_click_reaction=excluded.double_click_reaction,double_click_reaction_enabled=excluded.double_click_reaction_enabled,middle_click_autoscroll=excluded.middle_click_autoscroll",
+				params![preferences.zoom_percent, preferences.sidebar_width, preferences.show_members, preferences.animate_gifs, preferences.hide_media_links, preferences.confirm_external_links, preferences.smooth_scrolling, preferences.scroll_speed_percent, preferences.show_members_dms, preferences.compact_messages, preferences.double_click_reaction, preferences.double_click_reaction_enabled, preferences.middle_click_autoscroll])?;
 		}
 		Ok(())
 	}
@@ -2460,10 +2478,32 @@ mod tests {
 			serde_json::from_str(r#"{"voice_noise_suppression":true}"#).unwrap();
 		assert!(legacy.voice_processing.is_none());
 		assert!(legacy.voice_noise_suppression);
+		assert!(
+			legacy.show_server_list,
+			"older preferences keep the server list"
+		);
+		// A shortcut added later takes its default only if the saved profile left it free.
+		let toggle = model::Keybinds::default().toggle_server_list;
+		let saved = |previous: &model::KeyChord| {
+			let json = format!(
+				r#"{{"keybinds":{{"previous_channel":{{"key":"{}","modifiers":{}}}}}}}"#,
+				previous.key, previous.modifiers
+			);
+			serde_json::from_str::<AppPreferences>(&json)
+				.unwrap()
+				.keybinds
+		};
+		let free = saved(&model::Keybinds::default().previous_channel);
+		assert_eq!(free.toggle_server_list, toggle);
+		let taken = saved(&toggle);
+		assert_eq!(taken.previous_channel, toggle, "the saved choice is kept");
+		assert!(taken.toggle_server_list.key.is_empty() && taken.toggle_server_list.modifiers == 0);
+		assert!(taken.is_valid());
 		assert_eq!(legacy.text_sizes, model::TextSizes::default());
 		assert!(!legacy.hide_blocked_messages && !legacy.hide_ignored_messages);
 		// Preferences saved before the chat switch existed keep server tags in messages.
 		assert!(!legacy.hide_chat_server_tags);
+		assert_eq!(legacy.spoiler_media_style, model::SpoilerMediaStyle::Blur);
 		assert!(!legacy.setup_done);
 		// Older preferences leave every plugin's entries where the plugin placed them.
 		assert!(legacy.grouped_plugins.is_empty() && !legacy.plugin_bar_left);
@@ -2537,6 +2577,7 @@ mod tests {
 			},
 			hide_blocked_messages: true,
 			hide_ignored_messages: true,
+			spoiler_media_style: model::SpoilerMediaStyle::Button,
 			voice_noise_suppression: true,
 			voice_processing: Some(model::voice_settings::VoiceProcessing::from_legacy(true)),
 			voice_muted: true,
@@ -2623,6 +2664,16 @@ mod tests {
 		assert!(
 			legacy.confirm_call_switch,
 			"older preferences keep confirming call switches"
+		);
+		assert!(
+			legacy.hide_nitro_emojis,
+			"unset preferences keep Nitro-only emoji suggestions off by default"
+		);
+		let explicit_suggest: AppPreferences =
+			serde_json::from_str(r#"{"hide_nitro_emojis":false}"#).unwrap();
+		assert!(
+			!explicit_suggest.hide_nitro_emojis,
+			"an explicitly saved preference keeps Nitro-only emoji suggestions enabled"
 		);
 		for (key, format) in [
 			("12-hour", model::TimeFormat::TwelveHour),
@@ -2771,6 +2822,7 @@ mod tests {
 			animate_gifs: false,
 			smooth_scrolling: true,
 			scroll_speed_percent: 100,
+			middle_click_autoscroll: ReadingPreferences::MIDDLE_CLICK_AUTOSCROLL_DEFAULT,
 			hide_media_links: true,
 			confirm_external_links: true,
 		};
@@ -3129,6 +3181,7 @@ mod tests {
 			animate_gifs: false,
 			smooth_scrolling: true,
 			scroll_speed_percent: 100,
+			middle_click_autoscroll: !ReadingPreferences::MIDDLE_CLICK_AUTOSCROLL_DEFAULT,
 			hide_media_links: true,
 			confirm_external_links: true,
 		};
@@ -3137,6 +3190,21 @@ mod tests {
 
 		let store = LocalStore::open(&path).unwrap();
 		assert_eq!(store.reading_preferences().unwrap(), preferences);
+		// A store saved before the switch existed keeps the rest and takes this platform's default.
+		store
+			.0
+			.execute_batch("ALTER TABLE reading_preferences DROP COLUMN middle_click_autoscroll;")
+			.unwrap();
+		drop(store);
+		let store = LocalStore::open(&path).unwrap();
+		assert_eq!(
+			store.reading_preferences().unwrap(),
+			ReadingPreferences {
+				middle_click_autoscroll: ReadingPreferences::MIDDLE_CLICK_AUTOSCROLL_DEFAULT,
+				..preferences
+			}
+		);
+		store.save_reading_preferences(preferences).unwrap();
 		store.0.execute_batch("PRAGMA query_only=ON;").unwrap();
 		for replacement in [
 			ReadingPreferences::default(),
@@ -3151,6 +3219,7 @@ mod tests {
 				animate_gifs: false,
 				smooth_scrolling: true,
 				scroll_speed_percent: 100,
+				middle_click_autoscroll: ReadingPreferences::MIDDLE_CLICK_AUTOSCROLL_DEFAULT,
 				hide_media_links: true,
 				confirm_external_links: true,
 			},
@@ -3229,6 +3298,7 @@ mod tests {
 				.save_reading_preferences(ReadingPreferences {
 					smooth_scrolling: false,
 					scroll_speed_percent: 100,
+					middle_click_autoscroll: ReadingPreferences::MIDDLE_CLICK_AUTOSCROLL_DEFAULT,
 					..Default::default()
 				})
 				.unwrap();
@@ -3351,6 +3421,7 @@ mod tests {
 			double_click_reaction_enabled: false,
 			double_click_reaction: 0,
 			scroll_speed_percent: 140,
+			middle_click_autoscroll: ReadingPreferences::MIDDLE_CLICK_AUTOSCROLL_DEFAULT,
 		};
 		store.save_reading_preferences(preferences).unwrap();
 		let sql: String = store
@@ -3423,6 +3494,7 @@ mod tests {
 					animate_gifs: false,
 					smooth_scrolling: true,
 					scroll_speed_percent: 100,
+					middle_click_autoscroll: ReadingPreferences::MIDDLE_CLICK_AUTOSCROLL_DEFAULT,
 					hide_media_links: true,
 					confirm_external_links: true,
 				};
@@ -3452,6 +3524,7 @@ mod tests {
 					animate_gifs: false,
 					smooth_scrolling: true,
 					scroll_speed_percent: 100,
+					middle_click_autoscroll: ReadingPreferences::MIDDLE_CLICK_AUTOSCROLL_DEFAULT,
 					hide_media_links: true,
 					confirm_external_links: true,
 				}),
@@ -3472,6 +3545,7 @@ mod tests {
 				animate_gifs: false,
 				smooth_scrolling: true,
 				scroll_speed_percent: 100,
+				middle_click_autoscroll: ReadingPreferences::MIDDLE_CLICK_AUTOSCROLL_DEFAULT,
 				hide_media_links: true,
 				confirm_external_links: true,
 			}),

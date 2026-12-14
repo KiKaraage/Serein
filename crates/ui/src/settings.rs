@@ -159,7 +159,7 @@ impl Page {
 				"appearance customization font typography import ttf otf primary accent hex window effects transparency blur gradient names cosmetics decorations theme dark light system mode zoom scale layout sidebar width people members member list reset colour color preset"
 			}
 			Self::Chat => {
-				"chat messages media reading animate animated gifs autoplay hide image links confirm confirmation external browser smooth scrolling scroll speed motion trackpad wheel hidden channels channel list reset emoji emojis nitro fake suggestions autocomplete locked emoticons chat box automatically convert"
+				"chat messages media reading animate animated gifs autoplay hide image links spoiler spoilers blur blurred reveal confirm confirmation external browser smooth scrolling scroll speed motion trackpad wheel hidden channels channel list reset emoji emojis nitro fake suggestions autocomplete locked emoticons chat box automatically convert"
 			}
 			Self::MessagingPermissions => {
 				"messaging permissions spam filters direct messages dm friend requests personalized connected games"
@@ -306,6 +306,15 @@ impl MessagingUi {
 		}
 		self.settings.query.clear();
 	}
+	/// Ends a shortcut recording whose recorder is no longer on screen, after a navigation click
+	/// or any way of closing Settings. Only the Keybinds and Voice pages draw one, and a recording
+	/// left behind would keep blocking the shortcuts that stand aside for it.
+	pub(super) fn end_unseen_keybind_capture(&mut self) {
+		if !(self.settings.open && matches!(self.settings.page, Page::Keybinds | Page::Voice)) {
+			self.keybind_capture = None;
+		}
+	}
+
 	pub fn close_settings(&mut self) {
 		self.settings.open = false;
 	}
@@ -2231,6 +2240,34 @@ mod keybind_tests {
 				assert!(view.settings.page == Page::Keybinds);
 				assert!(view.settings.query.is_empty());
 			}
+		}
+	}
+
+	/// Recording only lasts while a recorder is on screen. One left behind by closing Settings,
+	/// or by leaving the page, kept blocking the in-app mute and deafen shortcuts.
+	#[test]
+	fn a_recording_ends_once_no_page_shows_its_recorder() {
+		let ctx = egui::Context::default();
+		let mut view = MessagingUi::default();
+		let mut state = State::default();
+		let target = crate::keybinds::CaptureTarget::Custom(0);
+		for (case, (open, page, kept)) in [
+			(true, Page::Keybinds, true),
+			(true, Page::Voice, true),
+			(true, Page::General, false),
+			(false, Page::Keybinds, false),
+		]
+		.into_iter()
+		.enumerate()
+		{
+			view.settings.open = open;
+			view.settings.page = page;
+			view.keybind_capture = Some(target);
+			let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+				view.show(ui, &mut state);
+			});
+			output.textures_delta.clear();
+			assert_eq!(view.keybind_capture.is_some(), kept, "case {case}");
 		}
 	}
 }

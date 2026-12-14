@@ -321,17 +321,10 @@ pub fn synthetic_pill_pixels(id: &str) -> Pixels {
     Pixels::from_rgba(w, h, rgba)
 }
 
-/// Leading `@silent` token suppresses pings (Discord behaviour): true when
-/// the draft's first non-whitespace token is the silent pill/label.
-pub fn draft_is_silent(edit: &TextEdit) -> bool {
-    let t = edit.text.trim_start();
-    t == "@silent" || t.starts_with("@silent ") || t.starts_with("@silent\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Runtime, col, el, text};
+    use rune::{Env, Runtime, col, el};
 
     fn demo_core() -> client_core::State {
         test_support::chat_demo_state()
@@ -390,11 +383,6 @@ mod tests {
             cands.iter().any(|c| matches!(&c.pick, Pick::Emoji(9001, n, false) if n == "serein_wave")),
             "wave emoji suggested: {cands:?}"
         );
-        // @silent detection on the leading token.
-        let mut e2 = TextEdit::new("@silent hello").rich();
-        assert!(draft_is_silent(&e2));
-        e2 = TextEdit::new("hello @silent").rich();
-        assert!(!draft_is_silent(&e2));
     }
 
     #[test]

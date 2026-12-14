@@ -9,7 +9,7 @@
 //! seam. Enable/disable execution stays with the desktop shell's
 //! extension host; the shell only renders the catalog (read-only here).
 
-use rune::{Color, El, col, el, text};
+use rune::{El, col, el, text};
 
 /// One extension row bound: (manifest id, display lines).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,15 +88,6 @@ pub fn catalog_section(catalog: &[extensions::Package]) -> El {
     page.child(el().key("ext-spacer").w_full().h(0.0))
 }
 
-/// Map a theme palette colour ("#rrggbb") to a Rune `Color`, mirroring the
-/// shipped theme application semantics (unknown/invalid → `None`, caller
-/// keeps the design-token default). Palette keys are the shipped
-/// `ThemePalette::colors` map.
-pub fn palette_color(palette: &extensions::ThemePalette, key: &str) -> Option<Color> {
-    let raw = palette.colors.get(key)?;
-    rune::hex(raw)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,14 +143,4 @@ mod tests {
         assert!(truncate(&long, 64).chars().count() <= 64);
     }
 
-    #[test]
-    fn palette_color_parses_hex() {
-        let pkg = fixture();
-        let theme = pkg.theme.expect("theme");
-        assert!(palette_color(&theme.dark, "accent").is_some());
-        assert!(palette_color(&theme.dark, "missing").is_none());
-        let mut bad = extensions::ThemePalette::default();
-        bad.colors.insert("accent".into(), "not-a-color".into());
-        assert!(palette_color(&bad, "accent").is_none());
     }
-}

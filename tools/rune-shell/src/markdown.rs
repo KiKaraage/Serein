@@ -19,8 +19,7 @@
 //!   - Bounds: input 8 KiB / 128 lines, 512 events, depth 16, 16 links,
 //!     100 mentions — exceeding any bound degrades to the literal fallback
 //!     (header + raw text, `limited = true`), never a panic or unbounded
-//!     allocation. A bounded cache (512 entries / 1 MiB bytes, LRU by
-//!     clock) mirrors `FormatCache`.
+//!     allocation.
 //!
 //! What is intentionally *not* ported yet (milestone 4 surfaces):
 //! embed/attachment rendering, reply previews, hover/press affordances on
@@ -32,7 +31,6 @@
 //! re-run on revision, and relative formatting is a milestone-4 polish).
 
 use rune::{Color, El, Span, col, el, rich, text};
-use std::collections::HashMap;
 // pulldown-cmark is the same parser family the shipped UI uses (0.13).
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
@@ -45,19 +43,8 @@ const MAX_LINKS: usize = 16;
 const MAX_SPOILERS: u8 = 32;
 const MAX_BLOCKS: usize = 32;
 const MAX_JUMBO: usize = 27;
-/// `FormatCache` bounds: entries and total bytes.
-const CACHE_ENTRIES: usize = 512;
-const CACHE_BYTES: usize = 1024 * 1024;
 /// Custom emoji name bound (shipped `emoji::custom_prefix`).
 const EMOJI_NAME_MAX: usize = 32;
-
-/// One styled run of parsed output. `text` is display text (mention tokens
-/// stay wire-shaped here; the renderer resolves them to labels).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SpanOut {
-    pub text: String,
-    pub style: Style,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
@@ -104,12 +91,6 @@ pub struct Formatted {
 }
 
 impl Formatted {
-    pub fn bytes(&self) -> usize {
-        self.spans.iter().map(|(t, _)| t.capacity()).sum::<usize>()
-            + self.blocks.iter().map(|b| b.code.capacity() + b.tag.capacity()).sum::<usize>()
-            + self.links.iter().map(|l| l.capacity()).sum::<usize>()
-    }
-
     fn limited_literal(input: &str, concealed: bool) -> Self {
         Formatted {
             spans: vec![(input.to_owned(), Style::default())],
@@ -120,64 +101,6 @@ impl Formatted {
             limited: true,
             spoilers: concealed,
         }
-    }
-}
-
-/// Bounded LRU parse cache mirroring shipped `FormatCache` accounting:
-/// keyed by (message id, part), source string compared, clock eviction.
-#[derive(Default)]
-pub struct FormatCache {
-    entries: HashMap<(u64, u16), (String, Formatted, u64)>,
-    bytes: usize,
-    clock: u64,
-}
-
-impl FormatCache {
-    pub fn get(&mut self, id: u64, source: &str) -> &Formatted {
-        self.clock += 1;
-        if self.entries.get(&(id, 0)).is_some_and(|(c, _, _)| c == source) {
-            let e = self.entries.get_mut(&(id, 0)).expect("cached");
-            e.2 = self.clock;
-            return &self.entries[&(id, 0)].1;
-        }
-        if let Some((s, p, _)) = self.entries.remove(&(id, 0)) {
-            self.bytes -= s.capacity() + p.bytes();
-        }
-        let mut end = source.len().min(MAX_INPUT);
-        while !source.is_char_boundary(end) {
-            end -= 1;
-        }
-        if let Some((line_end, _)) = source[..end].match_indices('\n').nth(MAX_LINES - 1) {
-            end = line_end;
-        }
-        let src = source[..end].to_owned();
-        let parsed = Formatted::parse(&src);
-        self.bytes += src.capacity() + parsed.bytes();
-        self.entries.insert((id, 0), (src, parsed, self.clock));
-        while self.entries.len() > CACHE_ENTRIES || self.bytes > CACHE_BYTES {
-            let oldest = *self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.2)
-                .expect("cache over budget")
-                .0;
-            let (s, p, _) = self.entries.remove(&oldest).expect("oldest");
-            self.bytes -= s.capacity() + p.bytes();
-        }
-        &self.entries[&(id, 0)].1
-    }
-
-    pub fn retain(&mut self, keep: impl Fn(u64) -> bool) {
-        let mut drop_bytes = 0usize;
-        self.entries.retain(|(id, _), (src, parsed, _)| {
-            if keep(*id) {
-                true
-            } else {
-                drop_bytes += src.capacity() + parsed.bytes();
-                false
-            }
-        });
-        self.bytes -= drop_bytes;
     }
 }
 
@@ -463,10 +386,6 @@ impl Formatted {
         }
         out.jumbo = only_emoji(&out.spans, &out.blocks, out.mention_count);
         out
-    }
-
-    fn push_literal(&mut self, text: &str, style: Style, source: &str, _base: usize) {
-        push_tokens(self, text, style, source);
     }
 
     fn push_literal_spoiler(
@@ -1169,14 +1088,4 @@ mod tests {
         assert!(Formatted::parse("<:wave:42>").jumbo, "single custom emoji jumbos");
     }
 
-    #[test]
-    fn cache_is_bounded_and_keyed() {
-        let mut c = FormatCache::default();
-        for i in 0..600u64 {
-            c.get(i, "hello <@1>");
-        }
-        assert!(c.entries.len() <= CACHE_ENTRIES);
-        c.retain(|id| id % 2 == 0);
-        assert!(c.entries.keys().all(|(id, _)| id % 2 == 0));
     }
-}

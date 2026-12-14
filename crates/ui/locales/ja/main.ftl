@@ -5509,3 +5509,9 @@ rune-nav-chat = チャット
 rune-nav-settings = 設定
 rune-nav-message-placeholder = メッセージ
 rune-nav-reveal-spoiler = スポイラーを表示
+
+# Rune shell interface font picker.
+rune-font-default-hanken = Hanken Grotesk（デフォルト）
+rune-font-inter-variable = Inter Variable
+rune-font-custom-label = カスタムインストールフォント
+rune-font-current = 現在：{ $family }

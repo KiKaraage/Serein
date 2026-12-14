@@ -5508,3 +5508,9 @@ rune-nav-chat = Sohbet
 rune-nav-settings = Ayarlar
 rune-nav-message-placeholder = Mesaj
 rune-nav-reveal-spoiler = Spoiler'ı göster
+
+# Rune shell interface font picker.
+rune-font-default-hanken = Hanken Grotesk (varsayılan)
+rune-font-inter-variable = Inter Variable
+rune-font-custom-label = Özel kurulu yazı tipi
+rune-font-current = Geçerli: { $family }

@@ -5555,3 +5555,9 @@ rune-nav-chat = Chat
 rune-nav-settings = Nastavení
 rune-nav-message-placeholder = Zpráva
 rune-nav-reveal-spoiler = Zobrazit spoiler
+
+# Rune shell interface font picker.
+rune-font-default-hanken = Hanken Grotesk (výchozí)
+rune-font-inter-variable = Inter Variable
+rune-font-custom-label = Vlastní nainstalované písmo
+rune-font-current = Aktuální: { $family }

@@ -5539,3 +5539,9 @@ rune-nav-chat = 聊天
 rune-nav-settings = 设置
 rune-nav-message-placeholder = 消息
 rune-nav-reveal-spoiler = 显示剧透
+
+# Rune shell interface font picker.
+rune-font-default-hanken = Hanken Grotesk（默认）
+rune-font-inter-variable = Inter Variable
+rune-font-custom-label = 自定义已安装字体
+rune-font-current = 当前：{ $family }

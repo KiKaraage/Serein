@@ -5530,3 +5530,9 @@ rune-nav-chat = Conversa
 rune-nav-settings = Configurações
 rune-nav-message-placeholder = Mensagem
 rune-nav-reveal-spoiler = Revelar spoiler
+
+# Rune shell interface font picker.
+rune-font-default-hanken = Hanken Grotesk (padrão)
+rune-font-inter-variable = Inter Variable
+rune-font-custom-label = Fonte instalada personalizada
+rune-font-current = Atual: { $family }

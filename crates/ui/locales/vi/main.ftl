@@ -5583,3 +5583,9 @@ rune-nav-chat = Trò chuyện
 rune-nav-settings = Cài đặt
 rune-nav-message-placeholder = Tin nhắn
 rune-nav-reveal-spoiler = Hiển thị spoiler
+
+# Rune shell interface font picker.
+rune-font-default-hanken = Hanken Grotesk (mặc định)
+rune-font-inter-variable = Inter Variable
+rune-font-custom-label = Phông chữ đã cài đặt tùy chỉnh
+rune-font-current = Hiện tại: { $family }

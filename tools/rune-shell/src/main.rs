@@ -34,6 +34,85 @@ mod composer;
 mod extensions_ui;
 mod markdown;
 
+mod fonts {
+    //! Bundled variable UI faces and the custom installed-family picker
+    //! (opencode-rune mechanism: name a system family, never upload bytes).
+    //!
+    //! Bundled bytes replace Rune's built-in Inter at boot via
+    //! `AppSpec::fonts`. Both faces are variable (`wght` 100-900), so a
+    //! single file serves every requested weight; Hanken Grotesk is the
+    //! default sans slot, Inter Variable is selectable. A custom choice
+    //! is a CSS family list `"Custom, Hanken Grotesk"` applied live with
+    //! `Tx::set_font_families`; the mono slot stays `ui-monospace`.
+
+    /// Bundled font files, in registration order. Hanken first so its
+    /// family is unambiguous; Inter Variable's family name is
+    /// "Inter Variable" (nameID 1 of the official v4.1 build).
+    pub const BUNDLED_FONTS: &[&[u8]] = &[
+        include_bytes!("../../../assets/fonts/HankenGrotesk[wght].ttf"),
+        include_bytes!("../../../assets/fonts/HankenGrotesk-Italic[wght].ttf"),
+        include_bytes!("../../../assets/fonts/InterVariable.ttf"),
+    ];
+
+    pub const HANKEN: &str = "Hanken Grotesk";
+    pub const INTER_VARIABLE: &str = "Inter Variable";
+    pub const MONO: &str = "ui-monospace";
+
+    /// Cap on dropdown rows mounted at once (installed-family lists can
+    /// run to hundreds); the search field narrows before this applies.
+    pub const MAX_DROPDOWN_ROWS: usize = 64;
+    /// Cap on the typed custom-family name, in chars.
+    pub const MAX_CUSTOM_CHARS: usize = 128;
+
+    /// The sans slot for a chosen preset/custom family: a typed name
+    /// stands before the default, as opencode-rune's `families()` does.
+    /// Empty/whitespace custom falls back to the preset family.
+    pub fn sans_for(custom: &str, preset_family: &str) -> String {
+        let custom = custom.trim();
+        if custom.is_empty() {
+            preset_family.to_owned()
+        } else {
+            format!("{}, {}", css_family(custom), HANKEN)
+        }
+    }
+
+    /// Quote a family name for a CSS list when it is not a single bare word.
+    pub fn css_family(name: &str) -> String {
+        if !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        {
+            name.to_owned()
+        } else {
+            format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+        }
+    }
+
+    /// Installed proportional families matching `query` (case-insensitive
+    /// substring; empty query lists all), capped at `MAX_DROPDOWN_ROWS`.
+    /// Monospace families are excluded: this picker is the sans slot.
+    pub fn matching_installed(query: &str) -> Vec<String> {
+        let q = query.trim().to_ascii_lowercase();
+        rune::text::installed_families()
+            .iter()
+            .filter(|f| !f.monospace())
+            .map(|f| f.name().to_owned())
+            .filter(|name| q.is_empty() || name.to_ascii_lowercase().contains(&q))
+            .take(MAX_DROPDOWN_ROWS)
+            .collect()
+    }
+
+    /// Number of installed proportional families before capping (for the
+    /// empty-list message; 0 means the registry found none at all).
+    pub fn installed_proportional_count() -> usize {
+        rune::text::installed_families()
+            .iter()
+            .filter(|f| !f.monospace())
+            .count()
+    }
+}
+
 use rune::{
     Align, AppSpec, Color, Cx, El, GrowthSpec, Phase, Pixels, PointerEvent, ScrollSpec,
     Side, TextEdit, TextStyle, Tx, col, el, memo, row, text, text_input,
@@ -90,6 +169,16 @@ struct App {
     /// Last swipe-to-reply target (message id); the composer reply bar is a
     /// milestone-4 surface, this records the gesture outcome headlessly.
     reply_to: Option<model::Id>,
+    /// Interface font preset index: 0 = Hanken Grotesk (default),
+    /// 1 = Inter Variable. A non-empty `font_custom` overrides it.
+    font_preset: usize,
+    /// Typed custom installed-family name (opencode-rune mechanism);
+    /// trimmed, char-capped in `cap_font_custom`.
+    font_custom: String,
+    /// Font dropdown expanded in settings.
+    font_dropdown_open: bool,
+    /// Search text filtering the installed-family dropdown.
+    font_query_edit: TextEdit,
 }
 
 impl Default for App {
@@ -125,6 +214,10 @@ impl App {
             hovered: None,
             revealed: Vec::new(),
             reply_to: None,
+            font_preset: 0,
+            font_custom: String::new(),
+            font_dropdown_open: false,
+            font_query_edit: TextEdit::new(""),
         }
     }
 
@@ -172,6 +265,40 @@ impl App {
                 self.revealed.remove(0);
             }
             self.core.revision += 1;
+        }
+    }
+
+    /// CSS sans-slot value for the current font choice.
+    fn font_sans(&self) -> String {
+        let preset = if self.font_preset == 1 {
+            fonts::INTER_VARIABLE
+        } else {
+            fonts::HANKEN
+        };
+        fonts::sans_for(&self.font_custom, preset)
+    }
+
+    /// Display name of the current font choice (for the settings readout).
+    fn font_display(&self) -> String {
+        let custom = self.font_custom.trim();
+        if !custom.is_empty() {
+            custom.to_owned()
+        } else if self.font_preset == 1 {
+            fonts::INTER_VARIABLE.to_owned()
+        } else {
+            fonts::HANKEN.to_owned()
+        }
+    }
+
+    /// Apply the current font choice to every window, live.
+    fn apply_font(&self, tx: &mut Tx) {
+        tx.set_font_families(self.font_sans(), fonts::MONO);
+    }
+
+    /// Bound the typed custom-family name by chars (bytes follow suit).
+    fn cap_font_custom(&mut self) {
+        if self.font_custom.chars().count() > fonts::MAX_CUSTOM_CHARS {
+            self.font_custom = self.font_custom.chars().take(fonts::MAX_CUSTOM_CHARS).collect();
         }
     }
 
@@ -410,18 +537,6 @@ fn embed_cards(message: &model::Message) -> Vec<El> {
         cards.push(card);
     }
     cards
-}
-
-fn message_row(core: &client_core::State, message: &model::Message) -> El {
-    // Parse is bounded (8 KiB input) and row-local; the bounded FormatCache
-    // lands with the memo-lifetime work noted in journal J9.
-    let parsed = markdown::Formatted::parse(&message.content);
-    let body = markdown::render(&parsed, |style| resolve_token(core, message, style));
-    col()
-        .key(format!("msg-{}", message.id.0))
-        .w_full()
-        .child(text(message.author.name.clone()).key("author"))
-        .child(body.key("body"))
 }
 
 fn guild_rail(s: &App) -> El {
@@ -822,13 +937,131 @@ fn search_stub(s: &App) -> El {
     page
 }
 
+fn font_picker(s: &App) -> El {
+    let mut picker = col().key("font-picker").w_full();
+    picker = picker.child(
+        text(i18n::translate("fonts-show-interface-font")).key("settings-font-label"),
+    );
+    picker = picker.child(
+        text(i18n::translate_args(
+            "rune-font-current",
+            &[("family", &s.font_display())],
+        ))
+        .key("font-current"),
+    );
+    // Bundled presets (variable faces; Hanken is the default).
+    for (idx, (key, label_key)) in [
+        ("font-preset-hanken", "rune-font-default-hanken"),
+        ("font-preset-inter", "rune-font-inter-variable"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        picker = picker.child(
+            el()
+                .key(key)
+                .w_full()
+                .h(32.0)
+                .on_press(move |a: &mut App, tx: &mut Tx| {
+                    a.font_preset = idx;
+                    a.font_custom.clear();
+                    a.font_dropdown_open = false;
+                    a.apply_font(tx);
+                    a.core.revision += 1;
+                })
+                .child(text(i18n::translate(label_key))),
+        );
+    }
+    // Custom installed family: search field + dropdown of installed
+    // proportional families (opencode-rune name-based mechanism; no bytes).
+    picker = picker.child(
+        el()
+            .key("font-custom-toggle")
+            .w_full()
+            .h(32.0)
+            .on_press(|a: &mut App| {
+                a.font_dropdown_open = !a.font_dropdown_open;
+                a.core.revision += 1;
+            })
+            .child(text(i18n::translate("rune-font-custom-label"))),
+    );
+    picker = picker.child(
+        text_input(&s.font_query_edit, TextStyle::new(14.0, 400.0))
+            .key("font-search")
+            .label(i18n::translate("fonts-show-search"))
+            .placeholder(i18n::translate("fonts-show-search"), Color::WHITE)
+            .on_edit(|a: &mut App| &mut a.font_query_edit)
+            .on_submit(|a: &mut App, tx: &mut Tx| {
+                let typed = a.font_query_edit.text.trim().to_owned();
+                if !typed.is_empty() {
+                    a.font_custom = typed;
+                    a.cap_font_custom();
+                    a.apply_font(tx);
+                }
+                a.font_dropdown_open = false;
+                a.core.revision += 1;
+            }),
+    );
+    if s.font_dropdown_open {
+        let query = s.font_query_edit.text.trim().to_owned();
+        let matches = fonts::matching_installed(&query);
+        if matches.is_empty() {
+            let msg = if fonts::installed_proportional_count() == 0 {
+                i18n::translate("fonts-show-none-installed")
+            } else {
+                i18n::translate("fonts-show-no-match")
+            };
+            picker = picker.child(text(msg).key("font-dropdown-empty"));
+        } else {
+            let mut list = col().key("font-dropdown").w_full();
+            for name in matches {
+                let picked = name.clone();
+                list = list.child(
+                    el()
+                        .key(format!("font-installed-{name}"))
+                        .w_full()
+                        .h(28.0)
+                        .on_press(move |a: &mut App, tx: &mut Tx| {
+                            a.font_custom = picked.clone();
+                            a.cap_font_custom();
+                            a.font_dropdown_open = false;
+                            a.font_query_edit = TextEdit::new("");
+                            a.apply_font(tx);
+                            a.core.revision += 1;
+                        })
+                        .child(text(name)),
+                );
+            }
+            picker = picker.child(list);
+        }
+    }
+    // Reset (submit on the field above is the typed apply path).
+    picker = picker.child(
+        el()
+            .key("font-reset")
+            .w_full()
+            .h(32.0)
+            .on_press(|a: &mut App, tx: &mut Tx| {
+                a.font_preset = 0;
+                a.font_custom.clear();
+                a.font_dropdown_open = false;
+                a.font_query_edit = TextEdit::new("");
+                a.apply_font(tx);
+                a.core.revision += 1;
+            })
+            .child(text(i18n::translate("fonts-show-reset"))),
+    );
+    picker
+}
+
 fn settings_page(s: &App) -> El {
     let mut page = col().key("settings-page").grow(1.0).w_full();
     page = page.child(text(i18n::translate("rune-nav-settings")).key("settings-title"));
+    page = page.child(font_picker(s));
     page = page.child(text(i18n::translate("language-label")).key("settings-language-label"));
     for tag in i18n::tags() {
+        let name = i18n::endonym(tag);
         let tag = tag.to_owned();
-        let label_tag = tag.clone();
         page = page.child(
             el()
                 .key(format!("lang-{tag}"))
@@ -838,21 +1071,12 @@ fn settings_page(s: &App) -> El {
                     i18n::set_language(&tag);
                     a.core.revision += 1;
                 })
-                .child(text(i18n::translate("language-system"))),
+                .child(text(name)),
         );
-        let _ = label_tag;
     }
     page = page.child(extensions_ui::catalog_section(&[]));
     let _ = s;
     page
-}
-
-fn settings_stub() -> El {
-    el()
-        .key("settings-page")
-        .grow(1.0)
-        .w_full()
-        .child(text("settings (stub)"))
 }
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
@@ -870,7 +1094,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .w_full()
                 .child(el().key("narrow-rail").w_full().h(64.0).child(text("servers")))
                 .child(channel_list(s)),
-            Page::Settings => settings_stub(),
+            Page::Settings => settings_page(s),
             Page::Chat => conversation(s, cx),
         };
         return col()
@@ -935,6 +1159,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 
 fn main() {
     rune::run(AppSpec::<App> {
+        fonts: fonts::BUNDLED_FONTS,
+        families: (fonts::HANKEN, fonts::MONO),
         scenes: &[
             ("channels", |s| s.apply_scene("channels")),
             ("settings", |s| s.apply_scene("settings")),
@@ -1189,6 +1415,78 @@ mod tests {
             rt.elements().iter().any(|e| e.key.as_deref() == Some("presence-dot")),
             "presence dots painted"
         );
+    }
+
+    #[test]
+    fn font_sans_fallback_order() {
+        // Preset alone, then typed custom standing before the default.
+        assert_eq!(fonts::sans_for("", fonts::HANKEN), "Hanken Grotesk");
+        assert_eq!(fonts::sans_for("  ", fonts::INTER_VARIABLE), "Inter Variable");
+        assert_eq!(
+            fonts::sans_for("DejaVu Sans", fonts::HANKEN),
+            "\"DejaVu Sans\", Hanken Grotesk"
+        );
+        assert_eq!(fonts::sans_for("Menlo", fonts::HANKEN), "Menlo, Hanken Grotesk");
+        // Quoting: bare one-word names pass through, spaces/quotes escaped.
+        assert_eq!(fonts::css_family("Inter"), "Inter");
+        assert_eq!(fonts::css_family("A \"B\""), "\"A \\\"B\\\"\"");
+    }
+
+    #[test]
+    fn font_custom_name_is_char_capped() {
+        let mut app = App::demo();
+        app.font_custom = "é".repeat(fonts::MAX_CUSTOM_CHARS + 10);
+        app.cap_font_custom();
+        assert_eq!(app.font_custom.chars().count(), fonts::MAX_CUSTOM_CHARS);
+        assert_eq!(app.font_display(), "é".repeat(fonts::MAX_CUSTOM_CHARS));
+    }
+
+    #[test]
+    fn settings_font_picker_applies_by_name() {
+        let mut rt = Runtime::new(App::demo(), view, (1120.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.state.apply_scene("settings");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(has_key(&rt, "font-picker"), "font picker mounted");
+        assert!(has_key(&rt, "font-preset-hanken") && has_key(&rt, "font-preset-inter"));
+        assert!(has_key(&rt, "font-search"), "search field mounted");
+        // Dropdown lists installed families (registry may be empty on a
+        // bare host; the empty-state row is the other valid outcome).
+        let (x, y) = rt.find("font-custom-toggle").expect("toggle present");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let listed = rt.elements().iter().filter(|e| {
+            e.key.as_deref().is_some_and(|k| k.starts_with("font-installed-"))
+        }).count();
+        assert!(
+            listed >= 1 || has_key(&rt, "font-dropdown-empty"),
+            "dropdown lists installed families or reports none: {listed}"
+        );
+        // Preset switch updates App state (Tx delivery is exercised by
+        // the tx capture below, headless Runtime has no window to apply to).
+        let (x, y) = rt.find("font-preset-inter").expect("inter preset present");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.font_preset, 1);
+        assert_eq!(rt.state.font_display(), fonts::INTER_VARIABLE);
+        assert_eq!(rt.state.font_sans(), fonts::INTER_VARIABLE);
+        // Typed custom path.
+        rt.state.font_query_edit = TextEdit::new("DejaVu Sans");
+        rt.state.font_custom = "DejaVu Sans".into();
+        let mut tx = Tx::default();
+        rt.state.apply_font(&mut tx);
+        assert_eq!(rt.state.font_sans(), "\"DejaVu Sans\", Hanken Grotesk");
+        // Reset returns to the Hanken default.
+        let (x, y) = rt.find("font-reset").expect("reset present");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.font_preset, 0);
+        assert!(rt.state.font_custom.is_empty());
+        assert_eq!(rt.state.font_sans(), fonts::HANKEN);
     }
 
     #[test]

@@ -5603,3 +5603,9 @@ rune-nav-chat = Chat
 rune-nav-settings = Settings
 rune-nav-message-placeholder = Message
 rune-nav-reveal-spoiler = Reveal spoiler
+
+# Rune shell interface font picker.
+rune-font-default-hanken = Hanken Grotesk (default)
+rune-font-inter-variable = Inter Variable
+rune-font-custom-label = Custom installed font
+rune-font-current = Current: { $family }

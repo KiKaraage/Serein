@@ -112,6 +112,29 @@ pub fn tags() -> impl Iterator<Item = &'static str> {
     CATALOGS.iter().map(|(t, _)| *t)
 }
 
+/// Endonym for a catalog tag (mirrors shipped `Language::name`; rendered
+/// in its own language regardless of the active bundle, like egui's).
+pub fn endonym(tag: &str) -> &'static str {
+    match tag {
+        "en-US" => "English",
+        "es" => "Español",
+        "fr" => "Français",
+        "de" => "Deutsch",
+        "ru" => "Русский",
+        "pt-BR" => "Português (Brasil)",
+        "tr" => "Türkçe",
+        "ja" => "日本語",
+        "ko" => "한국어",
+        "pl" => "Polski",
+        "it" => "Italiano",
+        "cs" => "Čeština",
+        "zh-TW" => "繁體中文",
+        "zh-CN" => "简体中文",
+        "vi" => "Tiếng Việt",
+        _ => "English",
+    }
+}
+
 /// Translate `key` (en-US active bundle). Unknown keys return a visible
 /// marker rather than empty text, matching the shipped loader's posture.
 pub fn translate(key: &str) -> String {
@@ -151,6 +174,36 @@ mod tests {
     }
 
     #[test]
+    fn endonyms_are_distinct_per_catalog() {
+        // Regression: the settings page once labelled every language
+        // row "System". Each tag must render its own endonym.
+        let mut seen: Vec<&str> = Vec::new();
+        for tag in tags() {
+            let name = endonym(tag);
+            assert_ne!(name, tag, "{tag} has no endonym");
+            assert!(!seen.contains(&name), "duplicate endonym {name:?}");
+            seen.push(name);
+        }
+        assert_eq!(seen.len(), CATALOGS.len());
+        assert_eq!(endonym("de"), "Deutsch");
+        assert_eq!(endonym("zh-CN"), "简体中文");
+    }
+
+    #[test]
+    fn rune_font_keys_resolve() {
+        assert_eq!(translate("rune-font-default-hanken"), "Hanken Grotesk (default)");
+        assert_eq!(translate("rune-font-inter-variable"), "Inter Variable");
+        assert_eq!(translate("rune-font-custom-label"), "Custom installed font");
+        // Fluent isolates interpolated args; strip the markers to compare text.
+        let current = translate_args("rune-font-current", &[("family", "Menlo")]);
+        let current: String = current.chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect();
+        assert_eq!(current, "Current: Menlo");
+        // Reused egui picker keys the shell draws with.
+        assert_eq!(translate("fonts-show-interface-font"), "Interface font");
+        assert_eq!(translate("fonts-show-reset"), "Reset");
+    }
+
+    #[test]
     fn rune_nav_keys_resolve() {
         assert_eq!(translate("rune-nav-servers"), "Servers");
         assert_eq!(translate("rune-nav-chat"), "Chat");
@@ -171,6 +224,10 @@ mod tests {
                 "rune-nav-settings",
                 "rune-nav-message-placeholder",
                 "rune-nav-reveal-spoiler",
+                "rune-font-default-hanken",
+                "rune-font-inter-variable",
+                "rune-font-custom-label",
+                "rune-font-current",
             ] {
                 assert!(
                     bundle.get_message(key).is_some(),

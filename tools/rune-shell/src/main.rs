@@ -34,6 +34,10 @@ mod pages;
 mod composer;
 mod extensions_ui;
 mod markdown;
+mod emoticons;
+mod outgoing;
+mod overlays;
+mod message_ui;
 
 mod fonts {
     //! Bundled variable UI faces and the custom installed-family picker
@@ -116,34 +120,47 @@ mod fonts {
 
 use rune::{
     Align, AppSpec, Color, Cx, El, GrowthSpec, Phase, Pixels, PointerEvent, ScrollSpec,
-    Side, TextEdit, TextStyle, Tx, col, el, memo, row, text, text_input,
+    TextEdit, TextStyle, Tx, col, el, memo, row, text, text_input,
 };
 use rune_kit_core::glyphs;
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
-/// Serein azure house accent (crates/ui/src/design.rs).
+// Active palette/accent/time style, updated each frame from App settings.
+static THEME_PRESET: AtomicU8 = AtomicU8::new(0);
+static ACCENT_RGB: AtomicU32 = AtomicU32::new(0x1a72e8);
+/// 0 = auto (24h), 1 = 12-hour, 2 = 24-hour.
+static TIME_FORMAT: AtomicU8 = AtomicU8::new(0);
+
+/// Serein azure house accent (crates/ui/src/design.rs), overridden by the
+/// Appearance accent picker.
 fn azure() -> Color {
-    Color::srgb(0x1a72e8)
+    Color::srgb(ACCENT_RGB.load(Ordering::Relaxed) & 0xFFFFFF)
 }
 
-// Serein Standard dark palette (`crates/ui/src/design.rs` `dark_common`):
-// base #0e0e10, sidebar #141416, chat #18181b, raised #202023, hover
-// #242427, selected #2e2e32, border #27272a, text_strong #ededed, text
-// #cfcfd4, muted #94949c, link #54abff, accent azure. J24 used Discord
-// stock greys; parity now follows Serein's own values (J25).
-fn col_rail() -> Color { Color::srgb(0x0e0e10) }
-fn col_sidebar() -> Color { Color::srgb(0x141416) }
-fn col_main() -> Color { Color::srgb(0x18181b) }
+fn themed(standard: u32, slate: u32, eclipse: u32) -> Color {
+    match THEME_PRESET.load(Ordering::Relaxed) {
+        1 => Color::srgb(slate),
+        2 => Color::srgb(eclipse),
+        _ => Color::srgb(standard),
+    }
+}
+
+// Serein Standard dark palette (`crates/ui/src/design.rs` `dark_common`),
+// with Slate and Eclipse presets mirroring the Appearance cards.
+fn col_rail() -> Color { themed(0x0e0e10, 0x151821, 0x050506) }
+fn col_sidebar() -> Color { themed(0x141416, 0x1a1d27, 0x08080a) }
+fn col_main() -> Color { themed(0x18181b, 0x1e222e, 0x0b0b0d) }
 #[allow(dead_code)]
-fn col_hover() -> Color { Color::srgb(0x242427) }
-fn col_selected() -> Color { Color::srgb(0x2e2e32) }
-fn col_muted() -> Color { Color::srgb(0x94949c) }
-fn col_faint() -> Color { Color::srgb(0x6d6f78) }
-fn col_input() -> Color { Color::srgb(0x202023) }
-fn col_border() -> Color { Color::srgb(0x27272a) }
-fn col_text() -> Color { Color::srgb(0xcfcfd4) }
-fn col_strong() -> Color { Color::srgb(0xededef) }
-fn col_link() -> Color { Color::srgb(0x54abff) }
+fn col_hover() -> Color { themed(0x242427, 0x2a3040, 0x17171c) }
+fn col_selected() -> Color { themed(0x2e2e32, 0x34405a, 0x1f1f26) }
+fn col_muted() -> Color { themed(0x94949c, 0x99a0b3, 0x8f909a) }
+fn col_faint() -> Color { themed(0x6d6f78, 0x747b8e, 0x666772) }
+fn col_input() -> Color { themed(0x202023, 0x252a38, 0x121216) }
+fn col_border() -> Color { themed(0x27272a, 0x2c3345, 0x1a1a21) }
+fn col_text() -> Color { themed(0xcfcfd4, 0xd2d7e3, 0xcacbd2) }
+fn col_strong() -> Color { themed(0xededef, 0xf0f3fa, 0xededf2) }
+fn col_link() -> Color { themed(0x54abff, 0x63b1ff, 0x5aa8ff) }
 pub(crate) fn col_skeleton() -> Color { col_muted().alpha(0.22) }
 
 // Shared dimensions from the egui shell (notifications.rs / lib.rs /
@@ -214,6 +231,28 @@ impl Default for Page {
     }
 }
 
+/// Inline editor for one message (channel, message, raw text, editor).
+struct EditState {
+    channel: model::Id,
+    message: model::Id,
+    original: String,
+    draft: TextEdit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PickerKind {
+    Emoji,
+    Gif,
+    Sticker,
+}
+
+#[derive(Clone, Debug)]
+struct PollVote {
+    message: model::Id,
+    selected: Vec<u32>,
+    preview: bool,
+}
+
 struct App {
     /// Shipped single-owner state. Demo mode only in this milestone:
     /// seeded from synthetic fixtures, never connected.
@@ -233,9 +272,43 @@ struct App {
     hovered: Option<model::Id>,
     /// Revealed spoiler regions: (message id, region) pairs, bounded.
     revealed: Vec<(model::Id, u8)>,
-    /// Last swipe-to-reply target (message id); the composer reply bar is a
-    /// milestone-4 surface, this records the gesture outcome headlessly.
-    reply_to: Option<model::Id>,
+    /// Inline message editor (#1487 parity); taken when an edit is submitted.
+    edit: Option<EditState>,
+    /// Emptied-edit confirmation: deleting the message is the only way to
+    /// clear its text when no attachments remain (egui parity).
+    delete_prompt: Option<(model::Id, model::Id)>,
+    /// Forward dialog target and draft destinations.
+    forward: Option<overlays::ForwardDraft>,
+    /// Quick reaction picker for the message under the pointer/menu.
+    reaction_picker: Option<model::Id>,
+    reaction_query: TextEdit,
+    /// Poll creator dialog (#1487 parity: composer + button).
+    poll_creator: Option<overlays::PollDraft>,
+    /// Local poll ballot/draft (message id, selected answer ids, preview results).
+    poll_vote: Option<PollVote>,
+    /// Component select drafts and revealed spoiler components (bounded).
+    component_revealed: Vec<(model::Id, u32)>,
+    component_select: std::collections::BTreeMap<(model::Id, u32), usize>,
+    /// Interaction modal pulled from client-core, if any (submitted or dismissed).
+    component_modal: Option<overlays::ComponentModalDraft>,
+    /// Composer picker panel (emoji/GIF/sticker) state.
+    picker: Option<PickerKind>,
+    picker_query: TextEdit,
+    /// Home (DMs/friends) versus a server in the rail/sidebar.
+    home: bool,
+    channel_menu_for: Option<model::Id>,
+    /// Channel browser / quick switcher / archives overlays.
+    channel_browser_open: bool,
+    channel_browser_query: TextEdit,
+    switcher_open: bool,
+    switcher_query: TextEdit,
+    archives_open: bool,
+    server_menu_open: bool,
+    server_settings_page: Option<usize>,
+    /// Docked user profile pane (member/DM/user click), separate from selected DM.
+    profile_pane: Option<model::Id>,
+    /// Transient status notice (toast line at the bottom of the shell).
+    notice: Option<String>,
     /// Interface font preset index: 0 = Hanken Grotesk (default),
     /// 1 = Inter Variable. A non-empty `font_custom` overrides it.
     font_preset: usize,
@@ -259,6 +332,16 @@ struct App {
     hide_blocked: bool,
     hide_ignored: bool,
     convert_emoticons: bool,
+    /// Send-time rewrites and author display (#1487 parity).
+    send_time_timestamps: bool,
+    text_replace_rules: Vec<model::TextReplaceRule>,
+    text_replace_find_edits: Vec<TextEdit>,
+    text_replace_with_edits: Vec<TextEdit>,
+    text_replace_on_edits: bool,
+    text_replace_rejection: Option<&'static str>,
+    unindent_code_blocks: bool,
+    username_display: model::UsernameDisplay,
+    show_device_indicator: bool,
     hide_nitro_emojis: bool,
     time_format: model::TimeFormat,
     /// Settings modal/page selection (index into pages::SETTINGS_PAGES).
@@ -276,11 +359,14 @@ struct App {
     /// Search pane query (header pill opens the pane; submit drains
     /// `State::request_search`).
     search_query_edit: TextEdit,
+    search_query: String,
     search_pane_open: bool,
     pins_pane_open: bool,
     /// Forum draft (title/body) + post composer open flag.
     forum_title_edit: TextEdit,
     forum_body_edit: TextEdit,
+    forum_query: TextEdit,
+    forum_tag_filter: Option<model::Id>,
     forum_composer_open: bool,
     forum_sort_activity: bool,
     /// Thread create draft.
@@ -298,6 +384,10 @@ struct App {
     /// Account accent hex text (Appearance).
     accent_edit: TextEdit,
     accent_color: Option<[u8; 3]>,
+    theme_preset: usize,
+    keybinds: model::keybinds::Keybinds,
+    join_invite_edit: TextEdit,
+    join_server_open: bool,
     // Narrow member dialog toggle is not modeled; wide member pane
     // visibility follows `reading.show_members`.
 }
@@ -371,6 +461,15 @@ impl App {
         if let Some(channel) = first_text {
             let _ = core.select(channel);
         }
+        let profile_name = core
+            .own_profile
+            .data
+            .as_ref()
+            .and_then(|d| d.global_name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| core.user.as_ref().map(|u| u.name.clone()).unwrap_or_default());
+        let profile_bio = core.own_profile.data.as_ref().map(|d| d.bio.clone()).unwrap_or_default();
+        let profile_pronouns = core.own_profile.data.as_ref().map(|d| d.pronouns.clone()).unwrap_or_default();
         App {
             core,
             page: Page::Chat,
@@ -380,7 +479,29 @@ impl App {
             menu_for: None,
             hovered: None,
             revealed: Vec::new(),
-            reply_to: None,
+            edit: None,
+            delete_prompt: None,
+            forward: None,
+            reaction_picker: None,
+            reaction_query: TextEdit::new(""),
+            poll_creator: None,
+            poll_vote: None,
+            component_revealed: Vec::new(),
+            component_select: std::collections::BTreeMap::new(),
+            component_modal: None,
+            picker: None,
+            picker_query: TextEdit::new(""),
+            home: false,
+            channel_menu_for: None,
+            channel_browser_open: false,
+            channel_browser_query: TextEdit::new(""),
+            switcher_open: false,
+            switcher_query: TextEdit::new(""),
+            archives_open: false,
+            server_menu_open: false,
+            server_settings_page: None,
+            profile_pane: None,
+            notice: None,
             font_preset: 0,
             font_custom: String::new(),
             font_dropdown_open: false,
@@ -397,6 +518,15 @@ impl App {
             hide_blocked: false,
             hide_ignored: false,
             convert_emoticons: true,
+            send_time_timestamps: false,
+            text_replace_rules: Vec::new(),
+            text_replace_find_edits: Vec::new(),
+            text_replace_with_edits: Vec::new(),
+            text_replace_on_edits: false,
+            text_replace_rejection: None,
+            unindent_code_blocks: false,
+            username_display: model::UsernameDisplay::Off,
+            show_device_indicator: false,
             hide_nitro_emojis: false,
             time_format: model::TimeFormat::default(),
             settings_page: 4,
@@ -409,23 +539,30 @@ impl App {
             friends_outgoing: false,
             add_friend_edit: TextEdit::new(""),
             search_query_edit: TextEdit::new(""),
+            search_query: String::new(),
             search_pane_open: false,
             pins_pane_open: false,
             forum_title_edit: TextEdit::new(""),
             forum_body_edit: TextEdit::new("").rich(),
+            forum_query: TextEdit::new(""),
+            forum_tag_filter: None,
             forum_composer_open: false,
             forum_sort_activity: true,
             thread_name_edit: TextEdit::new(""),
             thread_for: None,
-            profile_name_edit: TextEdit::new(""),
-            profile_bio_edit: TextEdit::new(""),
-            profile_pronouns_edit: TextEdit::new(""),
+            profile_name_edit: TextEdit::new(profile_name),
+            profile_bio_edit: TextEdit::new(profile_bio),
+            profile_pronouns_edit: TextEdit::new(profile_pronouns),
             server_nick_edit: TextEdit::new(""),
             voice_input_idx: 0,
             voice_output_idx: 0,
             voice_ptt: false,
             accent_edit: TextEdit::new(""),
             accent_color: None,
+            theme_preset: 0,
+            keybinds: model::keybinds::Keybinds::default(),
+            join_invite_edit: TextEdit::new(""),
+            join_server_open: false,
         }
     }
 
@@ -450,20 +587,287 @@ impl App {
         self.drain(cmd);
         self.draft = TextEdit::new("").rich();
         self.menu_for = None;
+        self.edit = None;
+        self.delete_prompt = None;
+        self.reaction_picker = None;
+        self.poll_vote = None;
+        self.picker = None;
+        self.profile_pane = None;
         self.page = Page::Chat;
         self.core.revision += 1;
     }
 
+    fn notify(&mut self, message: impl Into<String>) {
+        self.notice = Some(message.into());
+    }
+
+    /// The device-local send-time rewrites for one outgoing text, in order:
+    /// emoticons, literal replacements (also on edits when opted in), then,
+    /// for new messages, bare times and code-block unindent. Mirrors
+    /// `crates/ui/src/lib.rs::outgoing_transform` (#1487).
+    /// Returns `(transformed, replacements_skipped, replacements_emptied)`.
+    fn outgoing_transform(&self, text: &str, edit: bool) -> (String, bool, bool) {
+        let mut out = if self.convert_emoticons {
+            emoticons::convert(text)
+        } else {
+            text.to_owned()
+        };
+        let mut replacements_skipped = false;
+        let mut replacements_emptied = false;
+        if !self.text_replace_rules.is_empty() && (!edit || self.text_replace_on_edits) {
+            match outgoing::replace_rules(&out, &self.text_replace_rules) {
+                Some(replaced) => {
+                    replacements_emptied = if edit {
+                        !out.trim().is_empty() && replaced.trim().is_empty()
+                    } else {
+                        !model::message_options::content(&out).0.trim().is_empty()
+                            && model::message_options::content(&replaced).0.trim().is_empty()
+                    };
+                    out = replaced;
+                }
+                None => replacements_skipped = true,
+            }
+        }
+        if !edit {
+            if self.send_time_timestamps {
+                let now = time::OffsetDateTime::now_local()
+                    .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+                out = outgoing::convert_times_now(&out, now);
+            }
+            if self.unindent_code_blocks {
+                out = outgoing::unindent(&out);
+            }
+        }
+        (out, replacements_skipped, replacements_emptied)
+    }
+
+    fn start_edit(&mut self, message: model::Id) {
+        let Some(m) = self.core.timeline.get(message) else {
+            return;
+        };
+        let channel = m.channel;
+        let content = m.content.clone();
+        if !self.core.can_edit(channel, message) {
+            self.notify(self.core.status.to_owned());
+            return;
+        }
+        let draft = TextEdit::new(content.clone()).rich();
+        self.edit = Some(EditState {
+            channel,
+            message,
+            original: content,
+            draft,
+        });
+        self.delete_prompt = None;
+        self.menu_for = None;
+        self.reaction_picker = None;
+        self.core.revision += 1;
+    }
+
+    fn cancel_edit(&mut self) {
+        self.edit = None;
+        self.delete_prompt = None;
+        self.core.revision += 1;
+    }
+
+    fn submit_edit(&mut self) {
+        let Some(edit) = self.edit.take() else {
+            return;
+        };
+        let raw = edit.draft.text.clone();
+        let (content, skipped, emptied) = self.outgoing_transform(&raw, true);
+        let limit = self.core.content_limit();
+        if skipped {
+            self.notify(i18n::translate("composer-replacements-too-large"));
+            self.edit = Some(edit);
+            return;
+        }
+        let attachments_remain = self
+            .core
+            .timeline
+            .get(edit.message)
+            .is_some_and(|m| !m.attachments.is_empty());
+        let removed_all = emptied && content.trim().is_empty() && !attachments_remain;
+        let too_long = model::message_options::valid(&raw, limit, true)
+            && !model::message_options::valid(&content, limit, true);
+        if removed_all {
+            self.notify(i18n::translate("composer-replacements-removed-all-text"));
+            self.edit = Some(edit);
+            return;
+        }
+        if too_long {
+            self.notify(i18n::translate_args(
+                "composer-rewrite-too-long",
+                &[("limit", &limit.to_string())],
+            ));
+            self.edit = Some(edit);
+            return;
+        }
+        if content.trim().is_empty() && !attachments_remain {
+            // Discord/egui: emptying an edit without attachments asks to
+            // delete the message instead; keep the edit open until answered.
+            self.delete_prompt = Some((edit.channel, edit.message));
+            self.notify(i18n::translate("timeline-message-actions-delete-message"));
+            self.edit = Some(edit);
+            return;
+        }
+        let cmd = self.core.prepare_edit(edit.channel, edit.message, content.clone());
+        if cmd.is_none() {
+            self.notify(self.core.status.to_owned());
+            self.edit = Some(edit);
+            return;
+        }
+        self.core
+            .message_actions
+            .remember_edit_draft(edit.channel, edit.message, raw.clone());
+        self.drain(cmd);
+        self.delete_prompt = None;
+        self.core.revision += 1;
+    }
+
+    fn confirm_delete_prompt(&mut self) {
+        if let Some((channel, message)) = self.delete_prompt.take() {
+            let cmd = self.core.prepare_delete(channel, message);
+            if cmd.is_none() {
+                self.notify(self.core.status.to_owned());
+            } else {
+                self.drain(cmd);
+                self.edit = None;
+                self.core.revision += 1;
+            }
+        }
+    }
+
     fn submit_draft(&mut self, _tx: &mut Tx) {
+        if self.edit.is_some() {
+            self.submit_edit();
+            return;
+        }
         if self.draft.text.trim().is_empty() {
             return;
         }
-        let last = self.draft.text.len();
-        self.draft.set_selection(0, last);
-        let content = self.draft.selected_with_pills(|id| composer::wire_for_pill(id));
-        let cmd = self.core.prepare_text_send(&content);
+        let raw = {
+            let last = self.draft.text.len();
+            self.draft.set_selection(0, last);
+            self.draft.selected_with_pills(|id| composer::wire_for_pill(id))
+        };
+        let (content, skipped, emptied) = self.outgoing_transform(&raw, false);
+        if skipped {
+            self.notify(i18n::translate("composer-replacements-too-large"));
+            return;
+        }
+        let limit = self.core.content_limit();
+        let removed_all =
+            emptied && model::message_options::content(&content).0.trim().is_empty();
+        let too_long = model::message_options::valid(&raw, limit, true)
+            && !model::message_options::valid(&content, limit, true);
+        if removed_all {
+            self.notify(i18n::translate("composer-replacements-removed-all-text"));
+            return;
+        }
+        if too_long {
+            self.notify(i18n::translate_args(
+                "composer-rewrite-too-long",
+                &[("limit", &limit.to_string())],
+            ));
+            return;
+        }
+        let cmd = if let Some(reply) = self.core.reply {
+            self.core
+                .prepare_reply_send(reply.target(), &content, reply.mention)
+        } else {
+            self.core.prepare_text_send(&content)
+        };
+        if let Some(client_core::Command::Send { nonce, .. }) = &cmd
+            && content != raw
+        {
+            self.core.remember_pending_draft(nonce, raw.clone());
+        }
+        if cmd.is_none() {
+            self.notify(self.core.status.to_owned());
+            return;
+        }
         self.drain(cmd);
+        self.core.reply = None;
         self.draft = TextEdit::new("").rich();
+        self.picker = None;
+        self.core.revision += 1;
+    }
+
+    fn set_reply(&mut self, message: model::Id) {
+        let Some(m) = self.core.timeline.get(message) else {
+            return;
+        };
+        if m.ephemeral || (!self.core.demo && !self.core.gateway_connected) {
+            return;
+        }
+        self.core.reply = Some(client_core::Reply::to(message));
+        self.menu_for = None;
+        self.reaction_picker = None;
+        self.core.revision += 1;
+    }
+
+    fn toggle_reaction(&mut self, message: model::Id, emoji: model::ReactionEmoji) {
+        if let Some(cmd) = self.core.prepare_reaction(message, emoji) {
+            self.drain(Some(cmd));
+            self.reaction_picker = None;
+            self.core.revision += 1;
+        } else {
+            self.notify(self.core.status.to_owned());
+        }
+    }
+
+    fn toggle_pin(&mut self, message: model::Id) {
+        let Some(m) = self.core.timeline.get(message) else {
+            return;
+        };
+        let channel = m.channel;
+        let pinned = !self.core.is_pinned(channel, message);
+        if let Some(cmd) = self.core.prepare_pin(channel, message, pinned) {
+            self.drain(Some(cmd));
+            self.menu_for = None;
+            self.core.revision += 1;
+        } else {
+            self.notify(self.core.status.to_owned());
+        }
+    }
+
+    fn request_delete(&mut self, message: model::Id) {
+        let Some(m) = self.core.timeline.get(message) else {
+            return;
+        };
+        let channel = m.channel;
+        if let Some(cmd) = self.core.prepare_delete(channel, message) {
+            self.drain(Some(cmd));
+            self.menu_for = None;
+            self.core.revision += 1;
+        } else {
+            self.notify(self.core.status.to_owned());
+        }
+    }
+
+    fn open_forward(&mut self, message: model::Id) {
+        if !self.core.can_forward(message) {
+            self.notify(self.core.status.to_owned());
+            return;
+        }
+        self.forward = Some(overlays::ForwardDraft::new(self, message));
+        self.menu_for = None;
+        self.reaction_picker = None;
+        self.core.revision += 1;
+    }
+
+    fn open_profile(&mut self, user: model::Id) {
+        let guild = self
+            .core
+            .selected
+            .and_then(|c| self.core.channel(c))
+            .and_then(|c| c.guild);
+        if let Some(cmd) = self.core.request_profile(user, guild) {
+            self.drain(Some(cmd));
+        }
+        self.profile_pane = Some(user);
+        self.core.revision += 1;
     }
 
     fn reveal_spoiler(&mut self, message: model::Id, region: u8) {
@@ -510,6 +914,99 @@ impl App {
         }
     }
 
+    fn add_replace_rule(&mut self) {
+        if self.text_replace_rules.len() >= model::MAX_TEXT_REPLACE_RULES {
+            return;
+        }
+        self.text_replace_rules.push(model::TextReplaceRule::default());
+        self.text_replace_find_edits.push(TextEdit::new(""));
+        self.text_replace_with_edits.push(TextEdit::new(""));
+        self.text_replace_rejection = None;
+        self.core.revision += 1;
+    }
+
+    fn delete_replace_rule(&mut self, index: usize) {
+        if index < self.text_replace_rules.len() {
+            self.text_replace_rules.remove(index);
+            if index < self.text_replace_find_edits.len() { self.text_replace_find_edits.remove(index); }
+            if index < self.text_replace_with_edits.len() { self.text_replace_with_edits.remove(index); }
+            self.text_replace_rejection = None;
+            self.core.revision += 1;
+        }
+    }
+
+    fn move_replace_rule(&mut self, index: usize, up: bool) {
+        let len = self.text_replace_rules.len();
+        let other = if up {
+            index.checked_sub(1)
+        } else {
+            (index + 1 < len).then_some(index + 1)
+        };
+        let Some(other) = other else { return };
+        self.text_replace_rules.swap(index, other);
+        if index < self.text_replace_find_edits.len() && other < self.text_replace_find_edits.len() {
+            self.text_replace_find_edits.swap(index, other);
+        }
+        if index < self.text_replace_with_edits.len() && other < self.text_replace_with_edits.len() {
+            self.text_replace_with_edits.swap(index, other);
+        }
+        self.text_replace_rejection = None;
+        self.core.revision += 1;
+    }
+
+    fn revert_replace_edits(&mut self) {
+        let n = self.text_replace_rules.len();
+        self.text_replace_find_edits.truncate(n);
+        self.text_replace_with_edits.truncate(n);
+        for (i, rule) in self.text_replace_rules.iter().enumerate() {
+            if let Some(e) = self.text_replace_find_edits.get_mut(i) {
+                e.text = rule.find.clone();
+            }
+            if let Some(e) = self.text_replace_with_edits.get_mut(i) {
+                e.text = rule.replace.clone();
+            }
+        }
+    }
+
+    fn sync_replace_edits(&mut self) {
+        let n = self.text_replace_rules.len();
+        let find: Vec<String> = (0..n)
+            .map(|i| self.text_replace_find_edits.get(i).map(|e| e.text.clone()).unwrap_or_default())
+            .collect();
+        let with: Vec<String> = (0..n)
+            .map(|i| self.text_replace_with_edits.get(i).map(|e| e.text.clone()).unwrap_or_default())
+            .collect();
+        let candidate: Vec<model::TextReplaceRule> = find
+            .iter()
+            .zip(with.iter())
+            .zip(self.text_replace_rules.iter())
+            .map(|((find, replace), old)| model::TextReplaceRule {
+                find: find.clone(),
+                replace: replace.clone(),
+                whole_word: old.whole_word,
+            })
+            .collect();
+        let control = candidate.iter().any(|r| {
+            r.find.chars().any(char::is_control) || r.replace.chars().any(char::is_control)
+        });
+        if control {
+            self.revert_replace_edits();
+            self.text_replace_rejection = Some("settings-text-replace-control-chars");
+        } else if candidate.len() > model::MAX_TEXT_REPLACE_RULES
+            || candidate.iter().map(model::TextReplaceRule::bytes).sum::<usize>()
+                > model::MAX_TEXT_REPLACE_TOTAL_BYTES
+        {
+            self.revert_replace_edits();
+            self.text_replace_rejection = Some("settings-text-replace-budget");
+        } else {
+            if candidate != self.text_replace_rules {
+                self.text_replace_rejection = None;
+            }
+            self.text_replace_rules = candidate;
+        }
+        self.core.revision += 1;
+    }
+
     fn reseed(&mut self, core: client_core::State) {
         self.core = core;
         self.page = Page::Chat;
@@ -517,13 +1014,114 @@ impl App {
         self.menu_for = None;
         self.hovered = None;
         self.revealed.clear();
-        self.reply_to = None;
+        self.edit = None;
+        self.delete_prompt = None;
+        self.core.reply = None;
+        self.forward = None;
+        self.poll_creator = None;
+        self.poll_vote = None;
+        self.component_modal = None;
+        self.profile_pane = None;
         self.core.revision += 1;
     }
 
     fn apply_scene(&mut self, name: &str) {
         match name {
             "channels" => self.page = Page::Channels,
+            "home" => {
+                self.home = true;
+                self.page = Page::Friends;
+                self.core.open_home();
+            }
+            "polls" => {
+                let mut msgs: Vec<model::Message> = self.core.timeline.iter().cloned().collect();
+                if let Some(m) = msgs.last_mut() {
+                    m.content = "Vote on the synthetic poll below.".into();
+                    m.poll = Some(Box::new(model::polls::Poll {
+                        question: "Which surface should we polish next?".into(),
+                        answers: vec![
+                            model::polls::Answer { id: 1, media: model::polls::Media { text: "Timeline".into(), emoji: None }, votes: 4, me: false },
+                            model::polls::Answer { id: 2, media: model::polls::Media { text: "Composer".into(), emoji: None }, votes: 2, me: true },
+                            model::polls::Answer { id: 3, media: model::polls::Media { text: "Voice".into(), emoji: None }, votes: 1, me: false },
+                        ],
+                        expiry: None,
+                        multiselect: false,
+                        results_known: true,
+                        finalized: false,
+                    }));
+                }
+                self.core.timeline.clear();
+                for m in msgs {
+                    let _ = self.core.timeline.insert(m, false, false);
+                }
+                self.core.revision += 1;
+            }
+            "components" => {
+                let mut msgs: Vec<model::Message> = self.core.timeline.iter().cloned().collect();
+                if let Some(m) = msgs.last_mut() {
+                    m.content = "Synthetic bot response with components.".into();
+                    m.components = vec![
+                        model::Component {
+                            kind: 17,
+                            accent_color: Some(0x1a72e8),
+                            components: vec![
+                                model::Component { kind: 10, content: Some("Deployment preview".into()), ..Default::default() },
+                                model::Component { kind: 12, label: None, content: Some("All checks passed for the offline fixture.".into()), ..Default::default() },
+                                model::Component {
+                                    kind: 3,
+                                    custom_id: Some("select_env".into()),
+                                    placeholder: Some("Choose environment".into()),
+                                    options: vec![
+                                        model::ComponentOption { label: "Staging".into(), value: "staging".into(), ..Default::default() },
+                                        model::ComponentOption { label: "Production".into(), value: "production".into(), ..Default::default() },
+                                    ],
+                                    ..Default::default()
+                                },
+                                model::Component { kind: 1, components: vec![
+                                    model::Component { kind: 2, custom_id: Some("approve".into()), label: Some("Approve".into()), style: Some(3), ..Default::default() },
+                                    model::Component { kind: 2, custom_id: Some("cancel".into()), label: Some("Cancel".into()), style: Some(4), ..Default::default() },
+                                    model::Component { kind: 2, custom_id: Some("open".into()), label: Some("Open details".into()), style: Some(2), ..Default::default() },
+                                ], ..Default::default() },
+                            ],
+                            ..Default::default()
+                        },
+                    ];
+                }
+                self.core.timeline.clear();
+                for m in msgs {
+                    let _ = self.core.timeline.insert(m, false, false);
+                }
+                self.core.revision += 1;
+            }
+            "sticker" => {
+                test_support::seed_stickers(&mut self.core);
+                self.core.revision += 1;
+            }
+            "forward" => {
+                let last = self.core.timeline.iter().next_back().map(|m| m.id);
+                if let Some(id) = last {
+                    self.open_forward(id);
+                }
+            }
+            "profile" => {
+                self.profile_pane = Some(model::Id(2));
+                self.core.revision += 1;
+            }
+            "join" => self.join_server_open = true,
+            "picker" => {
+                self.picker = Some(PickerKind::Emoji);
+                self.picker_query = TextEdit::new("");
+            }
+            "edit" => {
+                let channel = self.core.selected;
+                let own = self.core.timeline.iter().rev().find(|m| {
+                    channel == Some(m.channel)
+                        && self.core.user.as_ref().is_some_and(|u| u.id == m.author.id)
+                }).map(|m| m.id);
+                if let Some(id) = own {
+                    self.start_edit(id);
+                }
+            }
             "voice" => {
                 self.reseed(test_support::voice_demo_state());
                 self.page = Page::Voice;
@@ -575,6 +1173,12 @@ fn estimate_height(message: &model::Message, chars_per_line: f32) -> f32 {
         .sum::<f32>()
         .min(128.0);
     let mut h = 58.0 + 18.0 * lines;
+    if message.reply_to.is_some() {
+        h += 24.0;
+    }
+    if message.forwarded {
+        h += 20.0;
+    }
     for e in &message.embeds {
         let mut elines = 0.0f32;
         if e.provider.as_ref().is_some_and(|pr| !pr.name.is_empty()) { elines += 1.0; }
@@ -813,21 +1417,43 @@ fn chrome_icon(glyph: &'static rune::Icon, size: f32) -> El {
 }
 fn guild_rail(s: &App) -> El {
     let mut rail = col().key("rail").w(RAIL_W).h_full().fill(col_rail()).py(4.0).gap(8.0).items_center();
-    // Home / DMs entry (Discord's top rail pill).
-    rail = rail.child(
-        avatar_tile("guild-home".into(), "@", 48.0, col_sidebar())
-            .on_press(|a: &mut App| a.page = Page::Channels),
-    );
+    // Home / DMs entry (Discord's top rail pill); active while home is open.
+    let home_sel = s.home;
+    let mut home = avatar_tile("guild-home".into(), "@", 48.0, if home_sel { azure() } else { col_sidebar() })
+        .on_press(|a: &mut App| {
+            a.home = true;
+            a.page = Page::Friends;
+            a.core.open_home();
+            a.core.revision += 1;
+        });
+    if home_sel {
+        home = home.border(2.0, azure());
+    }
+    rail = rail.child(home);
     rail = rail.child(el().key("rail-separator").w(27.0).h(2.0).radius(1.0).fill(col_input()));
     for guild in &s.core.guilds {
-        rail = rail.child(
-            avatar_tile(
-                format!("guild-{}", guild.id.0),
-                &guild_initials(&guild.name),
-                RAIL_TILE,
-                col_input(),
-            ),
-        );
+        let gid = guild.id;
+        let mut tile = avatar_tile(
+            format!("guild-{}", guild.id.0),
+            &guild_initials(&guild.name),
+            RAIL_TILE,
+            col_input(),
+        )
+        .on_press(move |a: &mut App| {
+            a.home = false;
+            let cmd = a.core.select_guild(gid);
+            a.drain(cmd);
+            if let Some(ch) = a.core.guild_target(gid) {
+                a.open_channel(ch);
+            } else {
+                a.page = Page::Chat;
+                a.core.revision += 1;
+            }
+        });
+        if !s.home && s.core.selected.and_then(|id| s.core.channel(id)).and_then(|c| c.guild) == Some(gid) {
+            tile = tile.border(2.0, azure());
+        }
+        rail = rail.child(tile);
     }
     rail = rail.child(
         el()
@@ -836,19 +1462,23 @@ fn guild_rail(s: &App) -> El {
             .h(RAIL_TILE)
             .radius(16.0)
             .fill(col_rail())
+            .border(1.0, col_border())
             .center()
+            .on_press(|a: &mut App| {
+                a.join_server_open = true;
+                a.core.revision += 1;
+            })
             .child(text("+").truncate()),
     );
     rail
 }
 
-fn channel_row(s_selected: Option<model::Id>, channel: &model::Channel) -> El {
+fn channel_row(s: &App, channel: &model::Channel) -> El {
     let id = channel.id;
-    let is_sel = Some(id) == s_selected;
+    let is_sel = Some(id) == s.core.selected;
     let glyph = match channel.kind {
         2 | 13 => "♪",
-        15 => "#",
-        11 | 12 => "#",
+        15 | 11 | 12 => "#",
         _ => "#",
     };
     let label = if channel.kind == 2 || channel.kind == 13 {
@@ -856,6 +1486,8 @@ fn channel_row(s_selected: Option<model::Id>, channel: &model::Channel) -> El {
     } else {
         format!("{glyph} {}", channel.name)
     };
+    let mentions = s.core.mention_count(id);
+    let unread = s.core.unread_count(id);
     let row_el = el()
         .key(format!("channel-{}", id.0))
         .w_full()
@@ -864,10 +1496,24 @@ fn channel_row(s_selected: Option<model::Id>, channel: &model::Channel) -> El {
         .px(8.0)
         .center_y()
         .on_press(move |a: &mut App| a.open_channel(id))
-        .on_long_press(move |a: &mut App, _ev: PointerEvent, _tx: &mut Tx| {
-            a.page = Page::Settings;
+        .on_secondary_press(move |a: &mut App, _ev: rune::PointerPress, _tx: &mut Tx| {
+            a.channel_menu_for = Some(id);
+            a.core.revision += 1;
         })
-        .child(body_text(label).truncate().color(if is_sel { col_strong() } else { col_muted() }));
+        .on_long_press(move |a: &mut App, _ev: PointerEvent, _tx: &mut Tx| {
+            a.channel_menu_for = Some(id);
+            a.core.revision += 1;
+        })
+        .child(
+            row().w_full().center_y().gap(6.0)
+                .child(body_text(label).truncate().grow(1.0).color(if is_sel { col_strong() } else if unread > 0 { col_text() } else { col_muted() }))
+                .child(if mentions > 0 {
+                    el().key("channel-mentions").h(18.0).min_w(18.0).radius(9.0).fill(Color::srgb(0xef5561)).px(5.0).center()
+                        .child(section_text(mentions.to_string()).color(col_strong()).key("channel-mentions-label"))
+                } else if unread > 0 {
+                    el().key("channel-unread").w(7.0).h(7.0).radius(3.5).fill(col_strong())
+                } else { el().w(0.0).h(0.0) }),
+        );
     if is_sel {
         row_el.fill(col_selected())
     } else {
@@ -905,11 +1551,100 @@ fn user_panel(s: &App) -> El {
         )
 }
 
+fn tab_button(key: &str, label: String, selected: bool, on_press: impl Fn(&mut App) + 'static) -> El {
+    el()
+        .key(key.to_owned())
+        .w_full()
+        .h(34.0)
+        .radius(6.0)
+        .px(8.0)
+        .center_y()
+        .fill(if selected { col_selected() } else { col_input() })
+        .on_press(move |a: &mut App| on_press(a))
+        .child(body_text(label).truncate().color(if selected { col_strong() } else { col_muted() }))
+}
+
+fn user_by_id(s: &App, id: model::Id) -> Option<model::User> {
+    if let Some(u) = s.core.user.as_ref().filter(|u| u.id == id) {
+        return Some(u.clone());
+    }
+    if let Some(u) = s.core.friend(id) {
+        return Some(u.clone());
+    }
+    for ch in &s.core.channels {
+        if let Some(u) = ch.recipients.iter().find(|u| u.id == id) {
+            return Some(u.clone());
+        }
+    }
+    if let Some(list) = &s.core.members {
+        for slot in list.slots.iter().flatten() {
+            if let model::MemberSlot::Person(m) = slot
+                && m.user.id == id
+            {
+                return Some(m.user.clone());
+            }
+        }
+    }
+    for m in s.core.timeline.iter().rev().take(256) {
+        if m.author.id == id {
+            return Some(m.author.clone());
+        }
+    }
+    None
+}
+
 fn channel_list(s: &App) -> El {
     let selected = s.core.selected;
     let guild = s.core.guilds.first();
     let mut list = col().key("sidebar").h_full().fill(col_input());
-    // Guild header (name + chevron), Discord's sidebar top bar.
+    if s.home {
+        list = list.child(
+            el()
+                .key("guild-header")
+                .w_full()
+                .h(HEADER_H)
+                .px(16.0)
+                .center_y()
+                .on_press(|a: &mut App| { a.channel_browser_open = true; a.core.revision += 1; })
+                .child(body_text(i18n::translate("friends")).truncate().grow(1.0).color(col_strong()).key("guild-name"))
+                .child(chrome_icon(&glyphs::SEARCH, 16.0).key("guild-chevron")),
+        );
+        let mut body = col().key("sidebar-body").w_full().grow(1.0).min_h(0.0).px(8.0).py(12.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
+        body = body.child(tab_button("sidebar-friends", i18n::translate("friends"), s.page == Page::Friends, |a: &mut App| {
+            a.page = Page::Friends;
+            a.core.revision += 1;
+        }));
+        body = body.child(tab_button("sidebar-servers", i18n::translate("rune-nav-servers"), s.page == Page::Channels, |a: &mut App| {
+            a.page = Page::Channels;
+            a.core.revision += 1;
+        }));
+        body = body.child(section_header("section-dms", "DIRECT MESSAGES".into()));
+        let mut dms: Vec<&model::Channel> = s.core.channels.iter().filter(|c| c.guild.is_none() && matches!(c.kind, 1 | 3)).collect();
+        dms.sort_by_key(|c| (c.kind, c.position));
+        for dm in dms.into_iter().take(64) {
+            let label = dm.recipients.first().map(|u| u.name.clone()).unwrap_or_else(|| dm.name.clone());
+            let dm_id = dm.id;
+            let mut row_el = el()
+                .key(format!("dm-{}", dm.id.0))
+                .w_full()
+                .h(CHANNEL_ROW_H)
+                .radius(6.0)
+                .px(8.0)
+                .center_y()
+                .on_press(move |a: &mut App| a.open_channel(dm_id))
+                .child(
+                    row().w_full().center_y().gap(6.0)
+                        .child(avatar_tile(format!("dm-avatar-{}", dm.id.0), &guild_initials(&label), 24.0, col_main()))
+                        .child(body_text(label).truncate().grow(1.0).color(if selected == Some(dm.id) { col_strong() } else { col_muted() }))
+                        .child(if s.core.unread_count(dm.id) > 0 { el().key("channel-unread").w(7.0).h(7.0).radius(3.5).fill(col_strong()) } else { el().w(0.0).h(0.0) }),
+                );
+            if selected == Some(dm.id) { row_el = row_el.fill(col_selected()); }
+            body = body.child(row_el);
+        }
+        list = list.child(body).child(user_panel(s));
+        return list;
+    }
+    // Guild header (name + browser search), Discord's sidebar top bar.
     let guild_name = guild.map(|g| g.name.clone()).unwrap_or_default();
     list = list.child(
         el()
@@ -919,12 +1654,15 @@ fn channel_list(s: &App) -> El {
             .px(16.0)
             .center_y()
             .child(body_text(guild_name.clone()).truncate().grow(1.0).color(col_strong()).key("guild-name"))
-            .child(muted_text("⌄").key("guild-chevron")),
+            .child(chrome_icon(&glyphs::SEARCH, 16.0).key("guild-chevron").on_press(|a: &mut App| {
+                a.channel_browser_open = true;
+                a.core.revision += 1;
+            })),
     );
     let mut body = col().key("sidebar-body").w_full().grow(1.0).min_h(0.0).px(8.0).py(12.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
     body = body.child(section_header("section-favorites", "FAVORITES".into()));
-    if let Some(sel) = selected.and_then(|id| s.core.channels.iter().find(|c| c.id == id)) {
-        body = body.child(channel_row(selected, sel).key("channel-favorite"));
+    if let Some(sel) = selected.and_then(|id| s.core.channels.iter().find(|c| c.id == id)).filter(|c| c.guild.is_some()) {
+        body = body.child(channel_row(s, sel).key("channel-favorite"));
     }
     // Categorized sections (kind 4), unparented channels, then any
     // remaining parented/thread channels — each emitted exactly once
@@ -939,7 +1677,7 @@ fn channel_list(s: &App) -> El {
         kids.sort_by_key(|c| c.position);
         for kid in kids {
             if emitted.insert(kid.id) {
-                body = body.child(channel_row(selected, kid));
+                body = body.child(channel_row(s, kid));
             }
         }
     }
@@ -947,14 +1685,14 @@ fn channel_list(s: &App) -> El {
     rest.sort_by_key(|c| c.position);
     for c in rest {
         if emitted.insert(c.id) {
-            body = body.child(channel_row(selected, c));
+            body = body.child(channel_row(s, c));
         }
     }
     let mut tail: Vec<&model::Channel> = s.core.channels.iter().filter(|c| c.guild.is_some() && c.kind != 4).collect();
     tail.sort_by_key(|c| c.position);
     for c in tail {
         if emitted.insert(c.id) {
-            body = body.child(channel_row(selected, c));
+            body = body.child(channel_row(s, c));
         }
     }
     list = list.child(body).child(user_panel(s));
@@ -968,12 +1706,12 @@ fn channel_list(s: &App) -> El {
 fn member_list(s: &App) -> El {
     let mut list = col().key("members").w(240.0).h_full().fill(col_input()).px(8.0).py(12.0).gap(2.0);
     if let Some(members) = &s.core.members {
-        for slot in members.slots.iter().take(64) {
+        for (slot_idx, slot) in members.slots.iter().take(64).enumerate() {
             match slot {
                 Some(model::MemberSlot::Group(label)) => {
                     list = list.child(
                         el()
-                            .key("member-group")
+                            .key(format!("member-group-{slot_idx}"))
                             .w_full()
                             .h(28.0)
                             .px(8.0)
@@ -986,6 +1724,7 @@ fn member_list(s: &App) -> El {
                         .nick
                         .clone()
                         .unwrap_or_else(|| member.user.name.clone());
+                    let uid = member.user.id;
                     let mut row_el = row()
                         .key(format!("member-{}", member.user.id.0))
                         .w_full()
@@ -994,6 +1733,7 @@ fn member_list(s: &App) -> El {
                         .px(8.0)
                         .gap(8.0)
                         .center_y()
+                        .on_press(move |a: &mut App| a.open_profile(uid))
                         .child(
                             avatar_tile(format!("member-avatar-{}", member.user.id.0), &guild_initials(&name), 28.0, col_main()),
                         )
@@ -1057,7 +1797,15 @@ fn clock_label(id: model::Id) -> String {
     const EPOCH_MS: i64 = 1_420_070_400_000;
     let secs = snowflake_seconds(id) + EPOCH_MS / 1000;
     let tod = secs.rem_euclid(86_400);
-    format!("{:02}:{:02}", tod / 3600, (tod % 3600) / 60)
+    let (h, m) = (tod / 3600, (tod % 3600) / 60);
+    match TIME_FORMAT.load(Ordering::Relaxed) {
+        1 => {
+            let suffix = if h < 12 { "AM" } else { "PM" };
+            let h12 = match h % 12 { 0 => 12, other => other };
+            format!("{h12}:{m:02} {suffix}")
+        }
+        _ => format!("{h:02}:{m:02}"),
+    }
 }
 
 /// Discord/egui header time: clock today, `Yesterday at HH:MM` yesterday,
@@ -1125,27 +1873,6 @@ fn message_time_label(id: model::Id) -> String {
     format!("{:02}/{:02}/{year} {:02}:{:02}", m, d, tod / 3600, (tod % 3600) / 60)
 }
 
-fn reaction_row(message: &model::Message) -> Option<El> {
-    let reactions = message.reactions.as_ref()?;
-    if reactions.is_empty() {
-        return None;
-    }
-    let mut row_el = row().key("reactions").gap(4.0).py(2.0);
-    for (i, r) in reactions.iter().take(20).enumerate() {
-        let label = r.emoji.label();
-        let chip = el()
-            .key(format!("reaction-{i}"))
-            .h(24.0)
-            .radius(6.0)
-            .px(8.0)
-            .center_y()
-            .fill(if r.me { Color::srgb(0x3d4a7a) } else { col_sidebar() })
-            .child(muted_text(format!("{label} {}", r.count)).truncate());
-        row_el = row_el.child(chip);
-    }
-    Some(row_el)
-}
-
 fn channel_header(s: &App) -> El {
     let selected = s.core.selected;
     let (glyph, name, topic) = match selected.and_then(|id| s.core.channel(id)) {
@@ -1199,6 +1926,10 @@ fn channel_header(s: &App) -> El {
 }
 
 fn conversation(s: &App, cx: &mut Cx<App>) -> El {
+    conversation_inner(s, cx, true)
+}
+
+fn conversation_inner(s: &App, cx: &mut Cx<App>, with_header: bool) -> El {
     let (w, _) = cx.window_size();
     let chars_per_line = ((w - 380.0) / 8.0).max(8.0);
     let revision = s.core.revision;
@@ -1244,7 +1975,6 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                         }
                     }
                     let body = markdown::render(&parsed, resolve);
-                    let extras = embed_cards(&shared);
                     // Grouping needs the previous displayed message (egui
                     // RowGrouping parity): computed outside the memo so the
                     // dep tuple can include it.
@@ -1255,7 +1985,19 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                     };
                     let grouped = messages_grouped(prev_msg.as_ref(), &shared);
                     let starts_day = prev_msg.as_ref().is_none_or(|p| day_key(p.id) != day_key(shared.id));
-                    memo(format!("msg-{}", id.0), (id.0, rev, grouped, starts_day), move || {
+                    let author_el = message_ui::author_line(a, &shared, header_time_label(id));
+                    let forwarded_el = message_ui::forwarded_origin(a, &shared);
+                    let reply_el = message_ui::reply_preview(a, &shared);
+                    let reactions_el = message_ui::reaction_row(a, &shared);
+                    let poll_el = message_ui::poll_card(a, &shared);
+                    let components_el = (!shared.components.is_empty()).then(|| message_ui::component_tree(a, &shared));
+                    let stickers_el = message_ui::stickers(&shared);
+                    let extras = embed_cards(&shared);
+                    let is_edited = shared.edited;
+                    let app_rev = a.core.revision;
+                    let show_gutter_time = grouped && a.hovered == Some(id);
+                    let compact = a.reading.compact_messages;
+                    memo(format!("msg-{}", id.0), (id.0, rev, app_rev, grouped, starts_day, show_gutter_time), move || {
                         let author_name = shared.author.name.clone();
                         let author_initials = guild_initials(&author_name);
                         let (y, mo, d) = snowflake_civil(id);
@@ -1280,64 +2022,103 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                                     ),
                             );
                         }
+                        if let Some(origin) = forwarded_el {
+                            text_col = text_col.child(origin);
+                        }
+                        if let Some(reply) = reply_el {
+                            text_col = text_col.child(reply);
+                        }
                         if grouped {
                             // Discord/egui grouped row: no author line; the
                             // clock sits in the avatar gutter (see avatar_el).
                             text_col = text_col.child(body.key("body"));
                         } else {
-                            text_col = text_col
-                                .child(
-                                    row()
-                                        .key("author-line")
-                                        .gap(8.0)
-                                        .center_y()
-                                        .child(text(author_name.clone()).font(TextStyle::new(15.0, 600.0)).truncate().key("author"))
-                                        .child(muted_text(header_time_label(id)).color(col_faint()).key("timestamp")),
-                                )
-                                .child(body.key("body"));
+                            text_col = text_col.child(author_el).child(body.key("body"));
                         }
-                        if let Some(reactions) = reaction_row(&shared) {
+                        if is_edited {
+                            text_col = text_col.child(
+                                muted_text(i18n::translate("timeline-show-with-scroll-edited"))
+                                    .color(col_faint())
+                                    .key("edited-marker"),
+                            );
+                        }
+                        for card in extras {
+                            text_col = text_col.child(card);
+                        }
+                        if let Some(components) = components_el {
+                            text_col = text_col.child(components);
+                        }
+                        if let Some(poll) = poll_el {
+                            text_col = text_col.child(poll);
+                        }
+                        if let Some(stickers) = stickers_el {
+                            text_col = text_col.child(stickers);
+                        }
+                        if let Some(reactions) = reactions_el {
                             text_col = text_col.child(reactions);
                         }
+                        let author_id = shared.author.id;
                         let avatar_el = if grouped {
-                            // Grouped rows keep the 40pt gutter, time on hover in
-                            // egui; statically show the clock in the gutter.
-                            el()
-                                .key(format!("avatar-{}", shared.author.id.0))
-                                .w(MESSAGE_AVATAR)
-                                .center()
-                                .child(muted_text(clock_label(id)).color(col_faint()).key("gutter-time"))
+                            if show_gutter_time {
+                                row()
+                                    .key(format!("avatar-{}", shared.author.id.0))
+                                    .w(MESSAGE_AVATAR)
+                                    .justify_end()
+                                    .child(muted_text(clock_label(id)).color(col_faint()).key("gutter-time"))
+                            } else {
+                                el()
+                                    .key(format!("avatar-{}", shared.author.id.0))
+                                    .w(MESSAGE_AVATAR)
+                                    .h(20.0)
+                            }
                         } else {
                             avatar_tile(format!("avatar-{}", shared.author.id.0), &author_initials, MESSAGE_AVATAR, col_input())
+                                .on_press(move |a: &mut App| a.open_profile(author_id))
                         };
-                        let mut row_el = row()
+                        row()
                             .key(format!("msg-{}", id.0))
                             .w_full()
                             .px(16.0)
-                            .py(if grouped { 1.0 } else { 6.0 })
+                            .py(if grouped { if compact { 0.0 } else { 1.0 } } else if compact { 2.0 } else { 6.0 })
                             .gap(16.0)
                             .child(avatar_el)
-                            .child(text_col);
-                        for card in extras {
-                            row_el = row_el.child(card);
-                        }
-                        row_el
-                            .on_hover({
+                            .child(text_col)
+                            .on_hover_change({
                                 let id = shared.id;
-                                move |a: &mut App| a.hovered = Some(id)
+                                move |a: &mut App, inside: bool, _tx: &mut Tx| {
+                                    if inside {
+                                        a.hovered = Some(id);
+                                    } else if a.hovered == Some(id)
+                                        && a.menu_for.is_none()
+                                        && a.reaction_picker.is_none()
+                                    {
+                                        a.hovered = None;
+                                    }
+                                }
                             })
                             .on_drag({
                                 let id = shared.id;
                                 move |a: &mut App, drag: &mut rune::Drag, _tx: &mut Tx| {
                                     if drag.phase == Phase::Up && drag.dx > 60.0 {
-                                        a.reply_to = Some(id);
+                                        a.set_reply(id);
                                     }
                                 }
                             })
+                            .on_secondary_press({
+                                let id = shared.id;
+                                move |a: &mut App, _ev: rune::PointerPress, _tx: &mut Tx| {
+                                    a.menu_for = Some(id);
+                                    a.reaction_picker = None;
+                                    a.core.revision += 1;
+                                }
+                            })
                             .on_long_press({
-                            let id = shared.id;
-                            move |a: &mut App, _ev: PointerEvent, _tx: &mut Tx| a.menu_for = Some(id)
-                        })
+                                let id = shared.id;
+                                move |a: &mut App, _ev: PointerEvent, _tx: &mut Tx| {
+                                    a.menu_for = Some(id);
+                                    a.core.revision += 1;
+                                }
+                            })
                     })
                 })
                 .virtual_rows_version(revision)
@@ -1373,7 +2154,24 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
         .pill_inline_image(move |id| composer::pill_image(id, &pill_images))
         .on_edit(|a: &mut App| &mut a.draft)
         .on_submit(|a: &mut App, tx: &mut Tx| a.submit_draft(tx));
-    let mut composer_col = col().key("composer").w_full().px(16.0).py(12.0);
+    let mut composer_col = col().key("composer").w_full().px(16.0).py(12.0).gap(6.0);
+    if s.edit.is_some() {
+        if let Some(bar) = message_ui::edit_bar(s) {
+            composer_col = composer_col.child(bar);
+        }
+        let mut body = col()
+            .key("conversation")
+            .grow(1.0)
+            .min_w(0.0)
+            .fill(col_main());
+        if with_header {
+            body = body.child(channel_header(s));
+        }
+        return body.child(scroll).child(composer_col);
+    }
+    if let Some(bar) = message_ui::reply_bar(s) {
+        composer_col = composer_col.child(bar);
+    }
     if let Some(query) = composer::detect_query(&s.draft) {
         if let Some(channel) = s.core.selected {
             let cands = composer::candidates(&s.core, channel, &query);
@@ -1405,6 +2203,38 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
             }
         }
     }
+    if s.picker.is_some() {
+        composer_col = composer_col.child(overlays::picker_panel(s));
+    }
+    let plus = chrome_icon(&glyphs::PLUS, 20.0).key("composer-plus")
+        .on_press(|a: &mut App| {
+            a.poll_creator = Some(overlays::PollDraft::new());
+            a.picker = None;
+            a.core.revision += 1;
+        });
+    let gift = chrome_icon(&glyphs::STAR, 20.0).key("composer-gift")
+        .on_press(|a: &mut App| {
+            a.picker = if a.picker == Some(PickerKind::Sticker) { None } else { Some(PickerKind::Sticker) };
+            a.picker_query = TextEdit::new("");
+            a.core.revision += 1;
+        });
+    let gif = muted_text("GIF").key("composer-gif")
+        .on_press(|a: &mut App| {
+            a.picker = if a.picker == Some(PickerKind::Gif) { None } else { Some(PickerKind::Gif) };
+            a.picker_query = TextEdit::new("");
+            a.core.revision += 1;
+            let cmd = a.core.request_gifs(None);
+            a.drain(cmd);
+        });
+    let emoji = chrome_icon(&glyphs::STAR_FILLED, 20.0).key("composer-emoji")
+        .on_press(|a: &mut App| {
+            a.picker = if a.picker == Some(PickerKind::Emoji) { None } else { Some(PickerKind::Emoji) };
+            a.picker_query = TextEdit::new("");
+            a.core.revision += 1;
+        });
+    let send = el().key("composer-send").w(36.0).h(32.0).radius(8.0).fill(azure()).center()
+        .on_press(|a: &mut App, tx: &mut Tx| a.submit_draft(tx))
+        .child(chrome_icon(&pages::ICON_SEND, 18.0).color(col_strong()));
     let composer_input_row = row()
         .key("composer-input-row")
         .w_full()
@@ -1414,25 +2244,23 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
         .px(12.0)
         .gap(8.0)
         .center_y()
-        .child(chrome_icon(&glyphs::PLUS, 20.0).key("composer-plus"))
+        .child(plus)
         .child(input)
-        .child(chrome_icon(&glyphs::STAR, 20.0).key("composer-gift"))
-        .child(muted_text("GIF").key("composer-gif"))
-        .child(chrome_icon(&glyphs::STAR_FILLED, 20.0).key("composer-emoji"));
+        .child(gift)
+        .child(gif)
+        .child(emoji)
+        .child(send);
     let composer = composer_col.child(composer_input_row);
-    let mut body = col().key("conversation").grow(1.0).min_w(0.0).fill(col_main()).child(channel_header(s)).child(scroll).child(composer);
-    if let Some(target) = s.hovered {
-        // Root-mounted anchored toolbar overlapping the row above (spike 6):
-        // escapes the scroll clip, flips inside the window at the top row.
-        body = body.child(
-            row()
-                .key("hover-toolbar")
-                .anchored(format!("msg-{}", target.0), Side::Top, Align::End, 0.0)
-                .children([
-                    el().key("tb-react").w(40.0).h(28.0).child(text("react")),
-                    el().key("tb-reply").w(40.0).h(28.0).child(text("reply")),
-                ]),
-        );
+    let mut body = col().key("conversation").grow(1.0).min_w(0.0).fill(col_main());
+    if with_header {
+        body = body.child(channel_header(s));
+    }
+    body = body.child(scroll).child(composer);
+    if let Some(toolbar) = message_ui::hover_toolbar(s) {
+        body = body.child(toolbar);
+    }
+    if let Some(picker) = message_ui::reaction_picker(s) {
+        body = body.child(picker);
     }
     if let Some(target) = s.menu_for {
         let concealed: Vec<u8> = s
@@ -1449,31 +2277,19 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                     .collect()
             })
             .unwrap_or_default();
-        let mut menu = el()
-            .key("message-menu")
-            .w_full()
-            .h(48.0)
-            .child(text(format!("message {} actions (stub)", target.0)));
-        for region in concealed {
-            menu = menu.child(
-                el()
-                    .key(format!("menu-reveal-{region}"))
-                    .w(120.0)
-                    .h(32.0)
-                    .on_press(move |a: &mut App| a.reveal_spoiler(target, region))
-                    .child(text(i18n::translate("rune-nav-reveal-spoiler"))),
-            );
+        if let Some(mut menu) = message_ui::message_menu(s) {
+            for region in concealed {
+                menu = menu.child(
+                    el()
+                        .key(format!("menu-reveal-{region}"))
+                        .w(120.0)
+                        .h(32.0)
+                        .on_press(move |a: &mut App| a.reveal_spoiler(target, region))
+                        .child(text(i18n::translate("rune-nav-reveal-spoiler"))),
+                );
+            }
+            body = body.child(menu);
         }
-        body = body.child(menu);
-    }
-    if let Some(target) = s.reply_to {
-        body = body.child(
-            el()
-                .key("reply-bar")
-                .w_full()
-                .h(32.0)
-                .child(text(format!("replying to {target}"))),
-        );
     }
     body
 }
@@ -1496,70 +2312,6 @@ fn synthetic_frame(seed: u64) -> Pixels {
         }
     }
     Pixels::from_rgba(w, h, rgba)
-}
-
-fn voice_stage(s: &App, cx: &mut Cx<App>) -> El {
-    let _ = cx;
-    let mut stage = col().key("voice-stage").grow(1.0).w_full();
-    // Active call tiles first (bounded by MAX_PARTICIPANTS = 64).
-    let mut tiles: Vec<(u64, String, bool, bool, bool)> = Vec::new();
-    if let Some(call) = &s.core.voice.active {
-        for p in call.participants.iter().take(64) {
-            let name = s
-                .core
-                .timeline
-                .iter()
-                .find(|m| m.author.id == p.user)
-                .map(|m| m.author.name.clone())
-                .unwrap_or_else(|| format!("user-{}", p.user.0));
-            tiles.push((p.user.0, name, p.muted || p.deafened, p.video, p.streaming));
-        }
-        stage = stage.child(text(call.phase.label()).key("voice-phase"));
-    }
-    // Roster (channels with people in them) when no active call.
-    if tiles.is_empty() {
-        for entry in s.core.voice.roster.iter().take(64) {
-            let name = entry
-                .member
-                .as_ref()
-                .map(|m| m.user.name.clone())
-                .unwrap_or_else(|| format!("user-{}", entry.participant.user.0));
-            tiles.push((
-                entry.participant.user.0,
-                name,
-                entry.participant.muted || entry.participant.deafened,
-                entry.participant.video,
-                entry.participant.streaming,
-            ));
-        }
-    }
-    if tiles.is_empty() {
-        stage = stage.child(text("not connected (stub)").key("voice-empty"));
-        return stage;
-    }
-    let mut grid = col().key("voice-tiles").w_full();
-    for (id, name, muted, video, streaming) in &tiles {
-        let mut tile = col()
-            .key(format!("voice-tile-{id}"))
-            .w_full()
-            .h(120.0)
-            .child(text(name.clone()).key("tile-name"));
-        if *video || *streaming {
-            let frame = synthetic_frame(*id);
-            tile = tile.child(
-                el()
-                    .key("tile-video")
-                    .w_full()
-                    .h(90.0)
-                    .pixels(&frame),
-            );
-        }
-        if *muted {
-            tile = tile.child(text("muted").key("tile-muted"));
-        }
-        grid = grid.child(tile);
-    }
-    stage.child(grid)
 }
 
 fn forum_overview(s: &App) -> El {
@@ -1585,17 +2337,6 @@ fn forum_overview(s: &App) -> El {
         for channel in s.core.channels.iter().take(64) {
             page = page.child(text(channel.name.clone()));
         }
-    }
-    page
-}
-
-fn search_stub(s: &App) -> El {
-    let mut page = col().key("search-page").grow(1.0).w_full();
-    page = page.child(text("search (stub)").key("search-title"));
-    // Show up to 64 recent timeline hits so the surface has content in
-    // fixtures; real search runs through client-core's search state.
-    for message in s.core.timeline.iter().rev().take(64) {
-        page = page.child(text(message.content.chars().take(80).collect::<String>()));
     }
     page
 }
@@ -1721,7 +2462,48 @@ fn settings_page(s: &App) -> El {
     pages::settings_page(s)
 }
 
+/// Root wrapper so dialogs pin over the whole shell and the notice sits on top.
+fn with_overlays(s: &App, shell: El) -> El {
+    let mut root = col().key("shell-root").w_full().h_full().child(shell);
+    if s.forward.is_some() {
+        root = root.child(overlays::forward_dialog(s));
+    }
+    if s.poll_creator.is_some() {
+        root = root.child(overlays::poll_creator_dialog(s));
+    }
+    if s.component_modal.is_some() {
+        root = root.child(overlays::component_modal_dialog(s));
+    }
+    if s.switcher_open {
+        root = root.child(overlays::switcher_dialog(s));
+    }
+    if s.channel_browser_open {
+        root = root.child(overlays::channel_browser_dialog(s));
+    }
+    if s.archives_open {
+        root = root.child(overlays::archives_dialog(s));
+    }
+    if s.join_server_open {
+        root = root.child(overlays::join_server_dialog(s));
+    }
+    if s.channel_menu_for.is_some() {
+        root = root.child(overlays::channel_menu(s));
+    }
+    if s.notice.is_some() {
+        root = root.child(overlays::notice_toast(s));
+    }
+    root
+}
+
 fn view(s: &App, cx: &mut Cx<App>) -> El {
+    THEME_PRESET.store(s.theme_preset.min(2) as u8, Ordering::Relaxed);
+    let accent = s.accent_color.unwrap_or([0x1a, 0x72, 0xe8]);
+    ACCENT_RGB.store(((accent[0] as u32) << 16) | ((accent[1] as u32) << 8) | accent[2] as u32, Ordering::Relaxed);
+    TIME_FORMAT.store(match s.time_format {
+        model::TimeFormat::TwelveHour => 1,
+        model::TimeFormat::TwentyFourHour => 2,
+        model::TimeFormat::Auto => 0,
+    }, Ordering::Relaxed);
     let (w, _h) = cx.window_size();
     let narrow = w < NARROW_BREAKPOINT;
     let show_members = w >= MEMBERS_BREAKPOINT;
@@ -1729,10 +2511,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 
     if narrow {
         let body = match s.page {
-            Page::Voice => pages::voice_detail_page(s),
-            Page::Forum => pages::forum_posts_page(s),
+            Page::Voice => pages::voice_detail_page(s, true),
+            Page::Forum => pages::forum_posts_page(s, true),
             Page::Friends => pages::friends_page(s),
-            Page::Thread => pages::thread_page(s, cx),
+            Page::Thread => pages::thread_page(s, cx, true),
             Page::Search => pages::search_pane(s),
             Page::Channels => col()
                 .key("channels-page")
@@ -1743,7 +2525,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             Page::Settings => settings_page(s),
             Page::Chat => conversation(s, cx),
         };
-        return col()
+        let shell = col()
             .key("shell-narrow")
             .w_full()
             .h_full()
@@ -1756,7 +2538,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .px(16.0)
                     .center_y()
                     .fill(col_input())
-                    .child(body_text(s.core.status.clone()).truncate()),
+                    .child(body_text(s.core.status).truncate()),
             )
             .child(body)
             .child(
@@ -1793,49 +2575,67 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                             .child(text(i18n::translate("rune-nav-settings")).color(if s.page == Page::Settings { col_strong() } else { col_muted() })),
                     ),
             );
+        return with_overlays(s, shell);
     }
 
     if s.page == Page::Settings {
         // Discord/egui parity: settings is a full-window modal replacing
         // the shell (rail+sidebar+chat), not a center-pane page.
-        return settings_page(s);
+        return with_overlays(s, settings_page(s));
     }
     let mut shell = row().key("shell-wide").w_full().h_full().fill(col_main());
     shell = shell.child(guild_rail(s));
     shell = shell.child(channel_list(s).w(sidebar_w));
     let is_forum = s.core.selected.is_some_and(|id| s.core.is_forum(id));
     let is_voice_sel = s.core.selected.is_some_and(|id| s.core.channel(id).is_some_and(|c| c.is_guild_voice()));
+    // The channel header spans the whole main area above the conversation and
+    // the right-hand member/profile sidebar, so toggling that sidebar never
+    // narrows the header.
+    let hoist_header = matches!(s.page, Page::Voice | Page::Thread | Page::Channels | Page::Chat)
+        || (s.page == Page::Forum && is_forum)
+        || (is_voice_sel && !matches!(s.page, Page::Friends | Page::Search | Page::Forum));
     let center = match s.page {
-        Page::Voice => pages::voice_detail_page(s),
-        Page::Forum if is_forum => pages::forum_posts_page(s),
+        Page::Voice => pages::voice_detail_page(s, false),
+        Page::Forum if is_forum => pages::forum_posts_page(s, false),
         Page::Forum => forum_overview(s),
         Page::Friends => pages::friends_page(s),
-        Page::Thread => pages::thread_page(s, cx),
+        Page::Thread => pages::thread_page(s, cx, false),
         Page::Search => pages::search_pane(s),
         Page::Settings => settings_page(s),
-        Page::Channels => conversation(s, cx),
-        _ if is_voice_sel => pages::voice_detail_page(s),
-        _ => conversation(s, cx),
+        Page::Channels => conversation_inner(s, cx, false),
+        _ if is_voice_sel => pages::voice_detail_page(s, false),
+        _ => conversation_inner(s, cx, false),
     };
-    shell = shell.child(center);
+    let mut body_row = row().key("main-body").w_full().grow(1.0).min_h(0.0);
+    body_row = body_row.child(center);
     if s.search_pane_open {
-        shell = shell.child(pages::search_pane(s));
+        body_row = body_row.child(pages::search_pane(s));
     } else if s.pins_pane_open {
-        shell = shell.child(pages::pins_pane(s));
+        body_row = body_row.child(pages::pins_pane(s));
     } else {
-        // DM profile pane (egui parity: 1:1 DM docks the profile).
-        let dm_user = if show_members && s.reading.show_members_dms {
-            s.core.selected.and_then(|id| s.core.channel(id))
-                .filter(|c| c.kind == 1 && c.guild.is_none())
-                .and_then(|c| c.recipients.first().cloned())
-        } else { None };
-        if let Some(user) = dm_user {
-            shell = shell.child(pages::dm_profile_pane(s, &user));
-        } else if show_members && s.reading.show_members {
-            shell = shell.child(member_list(s));
+        // Profile pane (clicked user/member) > DM docked profile > member list.
+        if show_members && let Some(user) = s.profile_pane.and_then(|id| user_by_id(s, id)) {
+            body_row = body_row.child(pages::profile_pane(s, &user));
+        } else {
+            let dm_user = if show_members && s.reading.show_members_dms {
+                s.core.selected.and_then(|id| s.core.channel(id))
+                    .filter(|c| c.kind == 1 && c.guild.is_none())
+                    .and_then(|c| c.recipients.first().cloned())
+            } else { None };
+            if let Some(user) = dm_user {
+                body_row = body_row.child(pages::dm_profile_pane(s, &user));
+            } else if show_members && s.reading.show_members {
+                body_row = body_row.child(member_list(s));
+            }
         }
     }
-    shell
+    let mut main_col = col().key("main-pane").grow(1.0).min_w(0.0).h_full().fill(col_main());
+    if hoist_header {
+        main_col = main_col.child(channel_header(s));
+    }
+    main_col = main_col.child(body_row);
+    shell = shell.child(main_col);
+    with_overlays(s, shell)
 }
 
 fn main() {
@@ -1853,7 +2653,59 @@ fn main() {
             ("search", |s| s.apply_scene("search")),
             ("friends", |s| s.apply_scene("friends")),
             ("thread", |s| s.apply_scene("thread")),
+            ("home", |s| s.apply_scene("home")),
+            ("polls", |s| s.apply_scene("polls")),
+            ("components", |s| s.apply_scene("components")),
+            ("sticker", |s| s.apply_scene("sticker")),
+            ("forward", |s| s.apply_scene("forward")),
+            ("profile", |s| s.apply_scene("profile")),
+            ("join", |s| s.apply_scene("join")),
+            ("picker", |s| s.apply_scene("picker")),
+            ("edit", |s| s.apply_scene("edit")),
         ],
+        poll: Some(|a: &mut App, _t: f64, _tx: &mut Tx| {
+            let before = a.component_modal.as_ref().map(|d| d.modal.id);
+            overlays::sync_component_modal(a);
+            let after = a.component_modal.as_ref().map(|d| d.modal.id);
+            before != after
+        }),
+        on_key: Some(|a: &mut App, ev: &rune::KeyEvent, _tx: &mut Tx| {
+            if ev.key == rune::Key::Escape {
+                let mut consumed = false;
+                if a.forward.is_some() { a.forward = None; consumed = true; }
+                if a.poll_creator.is_some() { a.poll_creator = None; consumed = true; }
+                if a.component_modal.is_some() {
+                    a.core.dismiss_interaction_modal();
+                    a.component_modal = None;
+                    consumed = true;
+                }
+                if a.switcher_open { a.switcher_open = false; consumed = true; }
+                if a.channel_browser_open { a.channel_browser_open = false; consumed = true; }
+                if a.archives_open { a.archives_open = false; consumed = true; }
+                if a.join_server_open { a.join_server_open = false; consumed = true; }
+                if a.channel_menu_for.is_some() { a.channel_menu_for = None; consumed = true; }
+                if a.menu_for.is_some() { a.menu_for = None; consumed = true; }
+                if a.reaction_picker.is_some() { a.reaction_picker = None; consumed = true; }
+                if a.notice.is_some() { a.notice = None; consumed = true; }
+                if a.edit.is_some() { a.cancel_edit(); consumed = true; }
+                if a.core.reply.is_some() { a.core.reply = None; consumed = true; }
+                if a.picker.is_some() { a.picker = None; consumed = true; }
+                if consumed { a.core.revision += 1; }
+                consumed
+            } else if ev.is_command('k') {
+                a.switcher_open = !a.switcher_open;
+                a.switcher_query = TextEdit::new("");
+                a.core.revision += 1;
+                true
+            } else if ev.is_command('f') {
+                a.search_pane_open = true;
+                a.pins_pane_open = false;
+                a.core.revision += 1;
+                true
+            } else {
+                false
+            }
+        }),
         ..AppSpec::new("Serein (Rune shell)", (1120.0, 760.0), App::demo, view)
     });
 }
@@ -1938,21 +2790,27 @@ mod tests {
                     || e.path.contains("/rows/msg-")),
             "message rows mounted"
         );
-        // Discord-shaped geometry: rail < sidebar < conversation < members,
-        // full height, no overlaps (J23 follow-up).
+        // Discord-shaped geometry: rail < sidebar < main pane; the channel header
+        // spans the full main pane above the conversation and member sidebar.
         let rail = rect_of(&rt, "rail").expect("rail");
         let sidebar = rect_of(&rt, "sidebar").expect("sidebar");
+        let header = rect_of(&rt, "channel-header-wrap").expect("channel header wrap");
         let conv = rect_of(&rt, "conversation").expect("conversation");
         let members = rect_of(&rt, "members").expect("members");
         assert_eq!(rail[0], 0.0);
         assert!((rail[2] - RAIL_W).abs() < 0.5, "rail width {} want {RAIL_W}", rail[2]);
         assert!((sidebar[2] - SIDEBAR_DEFAULT_W).abs() < 0.5, "sidebar width {} want {SIDEBAR_DEFAULT_W}", sidebar[2]);
         assert!((sidebar[0] - (rail[0] + rail[2])).abs() < 0.5, "sidebar abuts rail");
-        assert!((conv[0] - (sidebar[0] + sidebar[2])).abs() < 0.5, "conversation abuts sidebar");
+        let main_x = sidebar[0] + sidebar[2];
+        assert!((header[0] - main_x).abs() < 0.5, "header starts at main pane {header:?}");
+        assert!((header[2] - (1120.0 - main_x)).abs() < 0.5, "header spans main pane width {header:?}");
+        assert!((conv[0] - main_x).abs() < 0.5, "conversation abuts sidebar");
+        assert!((conv[1] - 49.0).abs() < 1.0 && (conv[3] - 711.0).abs() < 1.0, "conversation below header {conv:?}");
         assert!((members[0] - (conv[0] + conv[2])).abs() < 0.5, "members abut conversation");
         assert!((members[0] + members[2] - 1120.0).abs() < 0.5, "members reach right edge");
-        for r in [rail, sidebar, conv, members] {
-            assert!((r[3] - 760.0).abs() < 0.5, "column full height: {r:?}");
+        assert!((members[1] - 49.0).abs() < 1.0 && (members[3] - 711.0).abs() < 1.0, "members below header {members:?}");
+        for r in [rail, sidebar] {
+            assert!((r[3] - 760.0).abs() < 0.5, "navigation full height: {r:?}");
         }
         // Demo members seeded so the right column is not dead space.
         let people = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("member-") && !k.starts_with("member-avatar"))).count();
@@ -1972,8 +2830,29 @@ mod tests {
         // Parity (J25): day divider + search pill present.
         assert!(has_key(&rt, "day-divider"), "day divider present");
         assert!(has_key(&rt, "header-search"), "search pill present");
-        // Grouped rows: at least one grouped gutter time in demo (same-author run).
-        assert!(has_key(&rt, "gutter-time"), "grouped gutter time present");
+        // Grouped rows keep the timestamp out of the gutter until hovered.
+        assert!(!has_key(&rt, "gutter-time"), "grouped gutter time hidden at rest");
+        assert!(has_key(&rt, "reply-preview"), "reply preview rendered for the replied message");
+    }
+
+    #[test]
+    fn grouped_gutter_time_appears_on_hover() {
+        let mut rt = run_at(1120.0, 760.0);
+        assert!(!has_key(&rt, "gutter-time"));
+        // Hover a grouped row (the second visible message row).
+        let mut rows: Vec<_> = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("msg-")) && e.visible[3] > 0.0)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| a.rect[1].partial_cmp(&b.rect[1]).unwrap());
+        let grouped = rows.get(1).expect("second message row").clone();
+        let (cx, cy) = (grouped.rect[0] + grouped.rect[2] / 2.0, grouped.rect[1] + grouped.rect[3] / 2.0);
+        rt.pointer_move(cx, cy);
+        rt.frame(0.0);
+        for _ in 0..4 { rt.frame(1.0 / 120.0); }
+        assert!(has_key(&rt, "gutter-time"), "hovered grouped row shows its gutter clock");
     }
 
     #[test]
@@ -2201,7 +3080,7 @@ mod tests {
         rt.frame(0.0);
         for _ in 0..4 { rt.frame(1.0 / 120.0); }
         assert!(has_key(&rt, "members"), "members column mounted");
-        let groups = rt.elements().iter().filter(|e| e.key.as_deref() == Some("member-group")).count();
+        let groups = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("member-group"))).count();
         let people = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("member-"))).count();
         assert!(groups >= 1, "group headers: {groups}");
         assert!(people >= 1, "member rows: {people}");
@@ -2209,6 +3088,88 @@ mod tests {
             rt.elements().iter().any(|e| e.key.as_deref() == Some("presence-dot")),
             "presence dots painted"
         );
+    }
+
+    #[test]
+    fn new_scenes_mount() {
+        for scene in ["home", "polls", "components", "sticker", "forward", "profile", "join", "picker", "edit"] {
+            let mut rt = Runtime::new(App::demo(), view, (1120.0, 760.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.state.apply_scene(scene);
+            rt.invalidate();
+            rt.frame(0.0);
+            for _ in 0..3 { rt.frame(1.0 / 120.0); }
+            let key = match scene {
+                "home" => "friends-page",
+                "polls" => "poll-",
+                "components" => "components-",
+                "sticker" => "sticker-card-",
+                "forward" => "forward-dialog",
+                "profile" => "profile-pane",
+                "join" => "join-server-dialog",
+                "picker" => "composer-picker",
+                "edit" => "edit-bar",
+                _ => "",
+            };
+            assert!(
+                rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.starts_with(key)) || e.path.contains(key)),
+                "scene {scene} mounted {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn composer_applies_send_time_rewrites_and_keeps_raw_draft_on_failure() {
+        let mut app = App::demo();
+        app.convert_emoticons = true;
+        app.send_time_timestamps = true;
+        app.unindent_code_blocks = true;
+        app.text_replace_rules = vec![model::TextReplaceRule::new("cat".into(), "dog".into())];
+        app.draft = TextEdit::new("cat :) at 14:30\n```\n    let x = 1;\n    x\n```").rich();
+        let mut tx = Tx::default();
+        app.submit_draft(&mut tx);
+        let content = app.core.pending.last().expect("pending send").content.clone();
+        assert!(content.starts_with("dog 🙂 at <t:"), "content={content:?}");
+        assert!(content.contains("let x = 1;\nx"), "unindented code: {content:?}");
+        assert_eq!(app.core.pending.last().unwrap().draft_content, Some("cat :) at 14:30\n```\n    let x = 1;\n    x\n```".into()));
+        assert!(app.draft.text.is_empty(), "draft cleared after success");
+        // A replacement that removes all text keeps the raw draft and sends nothing.
+        app.text_replace_rules = vec![model::TextReplaceRule::new("only".into(), "".into())];
+        app.draft = TextEdit::new("only").rich();
+        let before = app.core.pending.len();
+        app.submit_draft(&mut tx);
+        assert_eq!(app.core.pending.len(), before, "emptied send blocked");
+        assert_eq!(app.draft.text, "only", "raw draft retained");
+    }
+
+    #[test]
+    fn edit_flow_updates_message_and_empty_edit_asks_to_delete() {
+        let mut app = App::demo();
+        let own = app
+            .core
+            .timeline
+            .iter()
+            .find(|m| app.core.user.as_ref().is_some_and(|u| u.id == m.author.id))
+            .map(|m| m.id)
+            .expect("own demo message");
+        app.start_edit(own);
+        assert!(app.edit.is_some(), "edit mode opened");
+        if let Some(edit) = app.edit.as_mut() {
+            edit.draft = TextEdit::new("edited text").rich();
+        }
+        app.submit_edit();
+        assert!(app.edit.is_none(), "edit closed after submit");
+        assert_eq!(app.core.timeline.get(own).unwrap().content, "edited text");
+        app.start_edit(own);
+        if let Some(edit) = app.edit.as_mut() {
+            edit.draft = TextEdit::new("").rich();
+        }
+        app.submit_edit();
+        assert!(app.delete_prompt.is_some(), "emptying asks to delete");
+        assert!(app.edit.is_some(), "edit stays open while confirming");
+        app.confirm_delete_prompt();
+        assert!(app.delete_prompt.is_none());
+        assert!(app.edit.is_none());
     }
 
     #[test]

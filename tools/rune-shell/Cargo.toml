@@ -1,7 +1,7 @@
 [package]
 name = "rune-shell"
 version = "0.0.1"
-edition = "2021"
+edition = "2024"
 license = "MIT"
 publish = false
 
@@ -29,6 +29,8 @@ client-core = { path = "../../crates/client-core" }
 model = { path = "../../crates/model" }
 test-support = { path = "../../crates/test-support" }
 extensions = { path = "../../crates/extensions" }
+# Local-time formatting for the #1487 send-time timestamp conversion parity.
+time = { version = "=0.3.55", features = ["local-offset"] }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 fluent-templates = { version = "=0.15.1", default-features = false, features = ["macros", "walkdir"] }
 

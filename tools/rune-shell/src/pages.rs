@@ -87,7 +87,7 @@ fn group(title: String, body: El) -> El {
         )
 }
 
-fn switch_row(key: &str, label: String, hint: Option<String>, on: bool, on_toggle: impl Fn(&mut App) + 'static) -> El {
+pub(crate) fn switch_row(key: &str, label: String, hint: Option<String>, on: bool, on_toggle: impl Fn(&mut App) + 'static) -> El {
     let mut r = row()
         .key(key.to_owned())
         .w_full()
@@ -428,9 +428,9 @@ pub fn profile_page(s: &App) -> El {
     let pronouns = data.as_ref().map(|d| d.pronouns.clone()).unwrap_or_default();
     let mut body = col().key("profile-page").w_full().gap(12.0);
     body = body.child(group(t("page-profile"), col().gap(8.0)
-        .child(field_row("profile-name", "Display name", &s.profile_name_edit.text, name.clone()))
-        .child(field_row("profile-bio", "About me", &s.profile_bio_edit.text, bio))
-        .child(field_row("profile-pronouns", "Pronouns", &s.profile_pronouns_edit.text, pronouns))
+        .child(profile_field("profile-name", "profile-edit-form-display-name", &s.profile_name_edit, name.clone(), |a: &mut App| &mut a.profile_name_edit))
+        .child(profile_field("profile-bio", "profile-edit-preview-about-me", &s.profile_bio_edit, bio, |a: &mut App| &mut a.profile_bio_edit))
+        .child(profile_field("profile-pronouns", "profile-edit-form-pronouns", &s.profile_pronouns_edit, pronouns, |a: &mut App| &mut a.profile_pronouns_edit))
         .child(row().w_full().justify_end().gap(8.0)
             .child(el().key("profile-save").radius(6.0).fill(crate::azure()).px(16.0).py(8.0).center()
                 .on_press(|a: &mut App| {
@@ -448,16 +448,27 @@ pub fn profile_page(s: &App) -> El {
                     a.drain(cmd);
                     a.core.revision += 1;
                 })
-                .child(body_text("Save").color(col_strong()).key("profile-save-label"))))));
+                .child(body_text(t("profile-edit-show-save-changes")).color(col_strong()).key("profile-save-label"))))));
     body
 }
 
-fn field_row(key: &str, label: &str, value: &str, placeholder: String) -> El {
+fn profile_field(
+    key: &str,
+    label_key: &str,
+    edit: &rune::TextEdit,
+    fallback: String,
+    lens: impl for<'a> Fn(&'a mut App) -> &'a mut rune::TextEdit + 'static,
+) -> El {
+    let placeholder = if edit.text.is_empty() { fallback } else { String::new() };
     col().key(key.to_owned()).w_full().gap(4.0)
-        .child(muted_text(label.to_owned()).key("field-label"))
+        .child(muted_text(t(label_key)).key("field-label"))
         .child(
-            el().key("field-box").w_full().h(40.0).radius(6.0).fill(col_sidebar()).px(12.0).center_y()
-                .child(muted_text(if value.is_empty() { placeholder } else { value.to_owned() }).truncate().key("field-value")),
+            row().w_full().h(40.0).radius(6.0).fill(col_sidebar()).px(12.0).center_y()
+                .child(rune::text_input(edit, TextStyle::new(14.0, 400.0))
+                    .key(format!("{key}-input"))
+                    .grow(1.0)
+                    .placeholder(placeholder, col_faint())
+                    .on_edit(lens)),
         )
 }
 
@@ -506,7 +517,13 @@ fn storage_page(s: &App) -> El {
     group(t("settings-storage-page-local-storage"), col().gap(2.0)
         .child(row().w_full().h(44.0).gap(12.0).center_y()
             .child(col().grow(1.0).child(body_text(t("settings-storage-page-clear-cache")).key("storage-clear-label")).child(muted_text(t("settings-storage-page-removes-cached-messages-and-media-drafts-and-your-login-stay")).key("storage-clear-hint")))
-            .child(el().key("storage-clear").radius(6.0).fill(col_input()).px(16.0).py(8.0).center().child(body_text(t("settings-storage-page-clear-cache")).key("storage-clear-btn"))))
+            .child(el().key("storage-clear").radius(6.0).fill(col_input()).px(16.0).py(8.0).center()
+                .on_press(|a: &mut App| {
+                    let _ = a.core.clear_search();
+                    a.notify(t("settings-storage-page-clear-cache"));
+                    a.core.revision += 1;
+                })
+                .child(body_text(t("settings-storage-page-clear-cache")).key("storage-clear-btn"))))
         .child(hline())
         .child(row().w_full().h(44.0).gap(12.0).center_y()
             .child(col().grow(1.0).child(body_text("Cached messages and media").key("storage-cache-label")).child(muted_text(s.core.status.to_owned()).key("storage-status")))))
@@ -517,14 +534,24 @@ fn appearance_page(s: &App) -> El {
     body = body.child(eyebrow(t("settings-appearance-settings-theme")));
     body = body.child(
         row().key("theme-presets").w_full().gap(12.0)
-            .child(preset_swatch("preset-standard", "Standard", col_input(), true))
-            .child(preset_swatch("preset-slate", "Slate", Color::srgb(0x262b38), false))
-            .child(preset_swatch("preset-eclipse", "Eclipse", Color::srgb(0x070708), false)),
+            .child(preset_swatch("preset-standard", "Standard", Color::srgb(0x0e0e10), s.theme_preset == 0, |a: &mut App| a.theme_preset = 0))
+            .child(preset_swatch("preset-slate", "Slate", Color::srgb(0x1a1d27), s.theme_preset == 1, |a: &mut App| a.theme_preset = 1))
+            .child(preset_swatch("preset-eclipse", "Eclipse", Color::srgb(0x050506), s.theme_preset == 2, |a: &mut App| a.theme_preset = 2)),
     );
     let accent_fill = s.accent_color.map(|c| Color::srgb(((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32)).unwrap_or_else(crate::azure);
     let accent_row = row().key("accent-row").w_full().gap(12.0).center_y()
         .child(body_text(t("settings-appearance-settings-primary-color")).truncate().grow(1.0))
-        .child(el().key("accent-swatch").w(28.0).h(28.0).radius(6.0).fill(accent_fill).center());
+        .child(el().key("accent-swatch").w(28.0).h(28.0).radius(6.0).fill(accent_fill).center()
+            .on_press(|a: &mut App| {
+                const PALETTE: [[u8; 3]; 6] = [
+                    [0x1a, 0x72, 0xe8], [0x23, 0xa5, 0x5a], [0xf0, 0xb2, 0x32],
+                    [0xef, 0x55, 0x61], [0xa3, 0x5b, 0xff], [0xff, 0x7a, 0xc1],
+                ];
+                let current = a.accent_color.unwrap_or([0x1a, 0x72, 0xe8]);
+                let idx = PALETTE.iter().position(|c| *c == current).map(|i| (i + 1) % PALETTE.len()).unwrap_or(0);
+                a.accent_color = Some(PALETTE[idx]);
+                a.core.revision += 1;
+            }));
     let accent_row = if s.accent_color.is_some() {
         accent_row.child(el().key("accent-reset").px(10.0).py(6.0).center().on_press(|a: &mut App| { a.accent_color = None; a.core.revision += 1; }).child(muted_text(t("settings-appearance-settings-reset")).key("accent-reset-label")))
     } else { accent_row };
@@ -555,9 +582,10 @@ fn appearance_page(s: &App) -> El {
     body
 }
 
-fn preset_swatch(key: &str, label: &str, fill: Color, selected: bool) -> El {
+fn preset_swatch(key: &str, label: &str, fill: Color, selected: bool, on_press: impl Fn(&mut App) + 'static) -> El {
     col().key(key.to_owned()).gap(6.0).child(
         el().key("preset-tile").w(56.0).h(40.0).radius(8.0).fill(fill).center()
+            .on_press(move |a: &mut App| { on_press(a); a.core.revision += 1; })
             .child(if selected { chrome_icon(&rune_kit_core::glyphs::CHECK, 18.0).key("preset-check") } else { el().key("preset-empty").w(0.0).h(0.0) }),
     ).child(muted_text(label.to_owned()).color(if selected { col_strong() } else { col_muted() }).key("preset-label"))
 }
@@ -576,10 +604,120 @@ fn chat_page(s: &App) -> El {
         .child(switch_row("chat-compact", "Compact message spacing".into(), None, s.reading.compact_messages, |a: &mut App| a.reading.compact_messages = !a.reading.compact_messages))
         .child(hline())
         .child(switch_row("chat-confirm-links", "Confirm before leaving Serein".into(), None, s.reading.confirm_external_links, |a: &mut App| a.reading.confirm_external_links = !a.reading.confirm_external_links))));
-    body = body.child(group(t("settings-chat-box"), switch_row("chat-emoticons", t("settings-convert-emoticons"), None, s.convert_emoticons, |a: &mut App| a.convert_emoticons = !a.convert_emoticons)));
+    body = body.child(group(t("settings-chat-box"), col().gap(2.0)
+        .child(switch_row("chat-emoticons", t("settings-convert-emoticons"), Some(t("settings-convert-emoticons-description")), s.convert_emoticons, |a: &mut App| a.convert_emoticons = !a.convert_emoticons))
+        .child(hline())
+        .child(switch_row("chat-send-timestamps", t("settings-send-timestamps"), Some(t("settings-send-timestamps-description")), s.send_time_timestamps, |a: &mut App| a.send_time_timestamps = !a.send_time_timestamps))
+        .child(hline())
+        .child(switch_row("chat-unindent-code", t("settings-unindent-code-blocks"), Some(t("settings-unindent-code-blocks-description")), s.unindent_code_blocks, |a: &mut App| a.unindent_code_blocks = !a.unindent_code_blocks))));
+    body = body.child(text_replace_settings(s));
+    body = body.child(message_authors_settings(s));
     body = body.child(group(t("settings-chat-settings-channel-list"), col().gap(2.0)
         .child(switch_row("chat-show-hidden", t("settings-chat-settings-show-hidden-channels"), None, s.show_hidden_channels, |a: &mut App| a.show_hidden_channels = !a.show_hidden_channels))));
     body = body.child(group(t("settings-chat-settings-emoji"), switch_row("chat-nitro", t("settings-chat-settings-suggest-nitro-emojis"), None, !s.hide_nitro_emojis, |a: &mut App| a.hide_nitro_emojis = !a.hide_nitro_emojis)));
+    body
+}
+
+fn text_replace_settings(s: &App) -> El {
+    let mut rules = col().key("text-replace-rules").w_full().gap(2.0)
+        .child(switch_row("text-replace-on-edits", t("settings-text-replace-on-edits"), Some(t("settings-text-replace-on-edits-description")), s.text_replace_on_edits, |a: &mut App| a.text_replace_on_edits = !a.text_replace_on_edits))
+        .child(hline());
+    if s.text_replace_rules.is_empty() {
+        rules = rules.child(muted_text(t("settings-text-replace-empty")).key("text-replace-empty"));
+    }
+    for (i, (rule, find_edit)) in s.text_replace_rules.iter().zip(s.text_replace_find_edits.iter()).enumerate().take(model::MAX_TEXT_REPLACE_RULES) {
+        let with_edit = s.text_replace_with_edits.get(i);
+        let mut row_el = row().key(format!("text-replace-row-{i}")).w_full().gap(6.0).center_y()
+            .child(
+                row().grow(1.0).h(34.0).radius(6.0).fill(col_input()).px(8.0).center_y()
+                    .child(rune::text_input(find_edit, TextStyle::new(13.0, 400.0))
+                        .key(format!("text-replace-find-{i}"))
+                        .grow(1.0)
+                        .max_len(model::MAX_TEXT_REPLACE_FIND_CHARS)
+                        .placeholder(t("settings-text-replace-find"), col_faint())
+                        .on_edit(move |a: &mut App| &mut a.text_replace_find_edits[i])
+                        .on_input_change(|a: &mut App, _tx: &mut Tx| crate::App::sync_replace_edits(a))),
+            )
+            .child(muted_text("→").key("text-replace-arrow"));
+        if let Some(with_edit) = with_edit {
+            row_el = row_el.child(
+                row().grow(1.0).h(34.0).radius(6.0).fill(col_input()).px(8.0).center_y()
+                    .child(rune::text_input(with_edit, TextStyle::new(13.0, 400.0))
+                        .key(format!("text-replace-with-{i}"))
+                        .grow(1.0)
+                        .max_len(model::MAX_TEXT_REPLACE_REPLACEMENT_CHARS)
+                        .placeholder(t("settings-text-replace-with"), col_faint())
+                        .on_edit(move |a: &mut App| &mut a.text_replace_with_edits[i])
+                        .on_input_change(|a: &mut App, _tx: &mut Tx| crate::App::sync_replace_edits(a))),
+            );
+        }
+        let whole = rule.whole_word;
+        row_el = row_el
+            .child(
+                el().key(format!("text-replace-word-{i}")).radius(6.0).px(8.0).py(6.0).center()
+                    .fill(if whole { crate::azure() } else { col_input() })
+                    .on_press(move |a: &mut App| {
+                        if let Some(r) = a.text_replace_rules.get_mut(i) {
+                            r.whole_word = !r.whole_word;
+                        }
+                        if let Some(w) = a.text_replace_with_edits.get(i) { let _ = w; }
+                        a.core.revision += 1;
+                    })
+                    .child(section_text(t("settings-text-replace-whole-word")).color(if whole { col_strong() } else { col_muted() })),
+            )
+            .child(el().key(format!("text-replace-up-{i}")).w(26.0).h(26.0).radius(6.0).fill(col_input()).center()
+                .on_press(move |a: &mut App| a.move_replace_rule(i, true))
+                .child(muted_text("↑").key("text-replace-up-label")))
+            .child(el().key(format!("text-replace-down-{i}")).w(26.0).h(26.0).radius(6.0).fill(col_input()).center()
+                .on_press(move |a: &mut App| a.move_replace_rule(i, false))
+                .child(muted_text("↓").key("text-replace-down-label")))
+            .child(el().key(format!("text-replace-delete-{i}")).w(26.0).h(26.0).radius(6.0).fill(col_input()).center()
+                .on_press(move |a: &mut App| a.delete_replace_rule(i))
+                .child(chrome_icon(&rune_kit_core::glyphs::CLOSE, 14.0)));
+        rules = rules.child(row_el);
+    }
+    if let Some(key) = s.text_replace_rejection {
+        rules = rules.child(muted_text(t(key)).color(Color::srgb(0xef5561)).key("text-replace-rejection"));
+    }
+    let can_add = s.text_replace_rules.len() < model::MAX_TEXT_REPLACE_RULES;
+    let mut add = el().key("text-replace-add").radius(6.0).fill(col_input()).px(12.0).py(8.0).center()
+        .child(body_text(t("settings-text-replace-add")));
+    if can_add {
+        add = add.on_press(|a: &mut App| a.add_replace_rule());
+    }
+    rules = rules.child(row().w_full().justify_end().child(add))
+        .child(muted_text(t("settings-text-replace-description")).key("text-replace-description"));
+    group(t("settings-text-replace"), rules)
+}
+
+fn message_authors_settings(s: &App) -> El {
+    let mode = s.username_display;
+    let mut row_el = row().key("username-display-row").w_full().h(36.0).gap(12.0).center_y()
+        .child(body_text(t("settings-username-display")).truncate().grow(1.0));
+    for (idx, key) in [
+        (0usize, "settings-username-off"),
+        (1usize, "settings-username-beside"),
+        (2usize, "settings-username-replace"),
+    ] {
+        let selected = mode.index() == idx;
+        row_el = row_el.child(
+            el().key(format!("username-display-{idx}")).radius(6.0).px(10.0).py(6.0).center()
+                .fill(if selected { crate::azure() } else { col_input() })
+                .on_press(move |a: &mut App| {
+                    if let Some(mode) = model::UsernameDisplay::from_index(idx) {
+                        a.username_display = mode;
+                    }
+                    a.core.revision += 1;
+                })
+                .child(muted_text(t(key)).color(if selected { col_strong() } else { col_muted() })),
+        );
+    }
+    let mut body = col().gap(2.0)
+        .child(row_el)
+        .child(muted_text(t("settings-username-display-description")).key("username-display-description"))
+        .child(hline())
+        .child(switch_row("show-device-indicator", t("settings-show-device-indicator"), Some(t("settings-show-device-indicator-description")), s.show_device_indicator, |a: &mut App| a.show_device_indicator = !a.show_device_indicator));
+    body = group(t("settings-message-authors"), body);
     body
 }
 
@@ -653,24 +791,48 @@ fn voice_settings_page(s: &App) -> El {
     body
 }
 
+fn chord_label(chord: &model::keybinds::KeyChord) -> String {
+    use model::keybinds::{ALT, CTRL, PRIMARY, SHIFT};
+    let mut parts = Vec::new();
+    if chord.modifiers & PRIMARY != 0 { parts.push("Ctrl".to_owned()); }
+    if chord.modifiers & SHIFT != 0 { parts.push("Shift".to_owned()); }
+    if chord.modifiers & ALT != 0 { parts.push("Alt".to_owned()); }
+    if chord.modifiers & CTRL != 0 { parts.push("Ctrl".to_owned()); }
+    if chord.key.is_empty() { return "Unassigned".into(); }
+    parts.push(chord.key.clone());
+    parts.join("+")
+}
+
 fn keybinds_page(s: &App) -> El {
+    use model::keybinds::KeybindAction;
     let mut body = col().key("keybinds-page").w_full().gap(12.0);
-    // Mirrors egui keybinds::show sections (Navigation / Chat / Voice).
-    let sections: &[(&str, &[&str])] = &[
-        ("Navigation", &["Show shortcuts", "Switch conversation", "Search conversation", "Close overlay", "Previous channel", "Next channel", "Previous server", "Next server"]),
-        ("Chat", &["Mark channel read", "Open emoji picker", "Open GIF picker", "Open sticker picker", "Send message", "Insert new line", "Edit last message", "Bold", "Italic", "Underline", "Strikethrough", "Inline code", "Code block", "Spoiler"]),
-        ("Voice", &["Push to talk", "Push to mute", "Toggle mute", "Toggle deafen"]),
+    let sections: &[(&str, &[KeybindAction])] = &[
+        ("Navigation", &[
+            KeybindAction::ShowShortcuts, KeybindAction::SwitchConversation, KeybindAction::SearchConversation,
+            KeybindAction::CloseOverlay, KeybindAction::NavigateBack, KeybindAction::NavigateForward,
+            KeybindAction::PreviousChannel, KeybindAction::NextChannel,
+        ]),
+        ("Chat", &[
+            KeybindAction::MarkChannelRead, KeybindAction::OpenEmojiPicker, KeybindAction::OpenGifPicker,
+            KeybindAction::OpenStickerPicker, KeybindAction::SendMessage, KeybindAction::InsertNewLine,
+            KeybindAction::EditLastMessage, KeybindAction::Bold, KeybindAction::Italic, KeybindAction::Underline,
+            KeybindAction::Strikethrough, KeybindAction::InlineCode, KeybindAction::CodeBlock, KeybindAction::Spoiler,
+        ]),
+        ("Voice", &[
+            KeybindAction::PushToTalk, KeybindAction::PushToMute, KeybindAction::ToggleMute, KeybindAction::ToggleDeafen,
+        ]),
     ];
     for (title, actions) in sections {
         let mut col_body = col().key("keybinds-group").gap(2.0);
-        for a in *actions {
+        for action in *actions {
+            let label = format!("{action:?}").replace("InsertNewLine", "Insert new line")
+                .replace("EditLastMessage", "Edit last message").replace("MarkChannelRead", "Mark channel read");
             col_body = col_body.child(row().key("keybind-row").w_full().h(36.0).gap(12.0).center_y()
-                .child(body_text((*a).to_owned()).truncate().grow(1.0))
-                .child(muted_text("—").key("keybind-chord")));
+                .child(body_text(label).truncate().grow(1.0))
+                .child(muted_text(chord_label(s.keybinds.chord(*action))).key("keybind-chord")));
         }
         body = body.child(group((*title).to_owned(), col_body));
     }
-    let _ = s;
     body
 }
 
@@ -827,7 +989,16 @@ pub fn friends_page(s: &App) -> El {
                                     .key("add-username-input")
                                     .grow(1.0)
                                     .placeholder(t("friends-enter-username"), col_faint())
-                                    .on_edit(|a: &mut App| &mut a.add_friend_edit),
+                                    .on_edit(|a: &mut App| &mut a.add_friend_edit)
+                                    .on_submit(|a: &mut App, _tx: &mut Tx| {
+                                        let name = a.add_friend_edit.text.trim().to_owned();
+                                        if !name.is_empty() {
+                                            let cmd = a.core.add_friend(&name);
+                                            if cmd.is_none() { a.notify(a.core.user_action_status().unwrap_or(a.core.status).to_owned()); }
+                                            a.drain(cmd);
+                                        }
+                                        a.core.revision += 1;
+                                    }),
                             ),
                     )
                     .child(
@@ -836,6 +1007,7 @@ pub fn friends_page(s: &App) -> El {
                                 let name = a.add_friend_edit.text.trim().to_owned();
                                 if !name.is_empty() {
                                     let cmd = a.core.add_friend(&name);
+                                    if cmd.is_none() { a.notify(a.core.user_action_status().unwrap_or(a.core.status).to_owned()); }
                                     a.drain(cmd);
                                 }
                                 a.core.revision += 1;
@@ -843,6 +1015,9 @@ pub fn friends_page(s: &App) -> El {
                             .child(body_text(t("friends-send-request")).color(col_strong()).key("add-send-label")),
                     ),
             );
+        if let Some(status) = s.core.user_action_status() {
+            body = body.child(muted_text(status.to_owned()).key("add-status"));
+        }
         page = page.child(body);
         return page;
     }
@@ -863,13 +1038,33 @@ pub fn friends_page(s: &App) -> El {
             shown += 1;
             if s.friends_tab == 2 && shown > 64 { break; }
             let accepted = *incoming_flag;
-            body = body.child(
-                row().key(format!("pending-{shown}")).w_full().h(56.0).gap(12.0).center_y()
-                    .child(avatar_tile(format!("pending-avatar-{}", user.id.0), &guild_initials(&user.name), 40.0, col_input()))
-                    .child(col().grow(1.0).child(body_text(user.name.clone()).truncate().key("pending-name")).child(muted_text(if accepted { "Incoming" } else { "Outgoing" }).key("pending-kind")))
-                    .child(el().key("pending-accept").w(36.0).h(36.0).radius(18.0).fill(col_input()).center().child(chrome_icon(&rune_kit_core::glyphs::CHECK, 18.0).key("pending-accept-icon")))
-                    .child(el().key("pending-reject").w(36.0).h(36.0).radius(18.0).fill(col_input()).center().child(chrome_icon(&rune_kit_core::glyphs::CLOSE, 18.0).key("pending-reject-icon"))),
+            let uid = user.id;
+            let mut row_el = row().key(format!("pending-{shown}")).w_full().h(56.0).gap(12.0).center_y()
+                .child(avatar_tile(format!("pending-avatar-{}", user.id.0), &guild_initials(&user.name), 40.0, col_input()))
+                .child(col().grow(1.0).child(body_text(user.name.clone()).truncate().key("pending-name")).child(muted_text(if accepted { t("friends-incoming") } else { t("friends-outgoing") }).key("pending-kind")));
+            if accepted {
+                row_el = row_el.child(
+                    el().key("pending-accept").w(36.0).h(36.0).radius(18.0).fill(col_input()).center()
+                        .on_press(move |a: &mut App| {
+                            let cmd = a.core.resolve_friend_request(uid, true);
+                            if cmd.is_none() { a.notify(a.core.user_action_status().unwrap_or(a.core.status).to_owned()); }
+                            a.drain(cmd);
+                            a.core.revision += 1;
+                        })
+                        .child(chrome_icon(&rune_kit_core::glyphs::CHECK, 18.0).color(Color::srgb(0x23a55a)).key("pending-accept-icon")),
+                );
+            }
+            row_el = row_el.child(
+                el().key("pending-reject").w(36.0).h(36.0).radius(18.0).fill(col_input()).center()
+                    .on_press(move |a: &mut App| {
+                        let cmd = a.core.resolve_friend_request(uid, false);
+                        if cmd.is_none() { a.notify(a.core.user_action_status().unwrap_or(a.core.status).to_owned()); }
+                        a.drain(cmd);
+                        a.core.revision += 1;
+                    })
+                    .child(chrome_icon(&rune_kit_core::glyphs::CLOSE, 18.0).color(Color::srgb(0xef5561)).key("pending-reject-icon")),
             );
+            body = body.child(row_el);
         }
         page = page.child(body);
         return page;
@@ -905,16 +1100,54 @@ pub fn friends_page(s: &App) -> El {
     for (i, user) in users.iter().enumerate().take(128) {
         let status = friend_status(s, user.clone());
         let dot = presence_dot_color(status.as_deref());
-        body = body.child(
-            row().key(format!("friend-{i}-{}", user.id.0)).w_full().h(56.0).gap(12.0).center_y()
+        let uid = user.id;
+        let user_clone = user.clone();
+        let mut row_el = row().key(format!("friend-{i}-{}", user.id.0)).w_full().h(56.0).gap(12.0).center_y()
+            .child(
+                el().key("friend-avatar-wrap").w(40.0).h(40.0).center()
+                    .on_press(move |a: &mut App| a.open_profile(uid))
+                    .child(avatar_tile(format!("friend-avatar-{}", user.id.0), &guild_initials(&user.name), 40.0, col_input()))
+                    .child(el().key("friend-dot").w(12.0).h(12.0).radius(6.0).fill(dot)),
+            )
+            .child(col().grow(1.0).child(body_text(user.name.clone()).truncate().key("friend-name")).child(muted_text(status.clone().unwrap_or_else(|| "Offline".into())).key("friend-status")));
+        if s.friends_tab == 3 {
+            row_el = row_el.child(
+                el().key("friend-unblock").radius(6.0).fill(col_input()).px(10.0).py(6.0).center()
+                    .on_press(move |a: &mut App| {
+                        let cmd = a.core.set_user_blocked(uid, false);
+                        if cmd.is_none() { a.notify(a.core.user_action_status().unwrap_or(a.core.status).to_owned()); }
+                        a.drain(cmd);
+                        a.core.revision += 1;
+                    })
+                    .child(body_text("Unblock")),
+            );
+        } else {
+            row_el = row_el
                 .child(
-                    el().key("friend-avatar-wrap").w(40.0).h(40.0).center()
-                        .child(avatar_tile(format!("friend-avatar-{}", user.id.0), &guild_initials(&user.name), 40.0, col_input()))
-                        .child(el().key("friend-dot").w(12.0).h(12.0).radius(6.0).fill(dot)),
+                    el().key("friend-msg").w(32.0).h(32.0).radius(16.0).fill(col_input()).center()
+                        .on_press(move |a: &mut App| {
+                            let cmd = a.core.open_friend_dm(uid).or_else(|| a.core.open_user_dm(&user_clone));
+                            if cmd.is_none() { a.notify(a.core.user_action_status().unwrap_or(a.core.status).to_owned()); }
+                            a.drain(cmd);
+                            if let Some(ch) = a.core.channels.iter().find(|c| c.guild.is_none() && c.kind == 1 && c.recipients.len() == 1 && c.recipients[0].id == uid).map(|c| c.id) {
+                                a.open_channel(ch);
+                            }
+                            a.core.revision += 1;
+                        })
+                        .child(chrome_icon(&crate::pages::ICON_SEND, 16.0).key("friend-msg-icon")),
                 )
-                .child(col().grow(1.0).child(body_text(user.name.clone()).truncate().key("friend-name")).child(muted_text(status.clone().unwrap_or_else(|| "Offline".into())).key("friend-status")))
-                .child(chrome_icon(&rune_kit_core::glyphs::INFO, 20.0).key("friend-msg")),
-        );
+                .child(
+                    el().key("friend-remove").w(32.0).h(32.0).radius(16.0).fill(col_input()).center()
+                        .on_press(move |a: &mut App| {
+                            let cmd = a.core.remove_friend(uid);
+                            if cmd.is_none() { a.notify(a.core.user_action_status().unwrap_or(a.core.status).to_owned()); }
+                            a.drain(cmd);
+                            a.core.revision += 1;
+                        })
+                        .child(chrome_icon(&rune_kit_core::glyphs::CLOSE, 16.0).key("friend-remove-icon")),
+                );
+        }
+        body = body.child(row_el);
     }
     let _ = colors_hint;
     page.child(body)
@@ -928,6 +1161,10 @@ fn friends_search_row(s: &App) -> El {
                 .grow(1.0)
                 .placeholder(t("friends-search"), col_faint())
                 .on_edit(|a: &mut App| &mut a.friends_query_edit)
+                .on_input_change(|a: &mut App, _tx: &mut Tx| {
+                    a.friends_query = a.friends_query_edit.text.clone();
+                    a.core.revision += 1;
+                })
                 .on_submit(|a: &mut App, _tx: &mut Tx| {
                     a.friends_query = a.friends_query_edit.text.clone();
                     a.core.revision += 1;
@@ -957,8 +1194,13 @@ pub fn search_pane(s: &App) -> El {
             .child(rune::text_input(&s.search_query_edit, TextStyle::new(15.0, 400.0)).key("search-input").grow(1.0)
                 .placeholder(t("search"), col_faint())
                 .on_edit(|a: &mut App| &mut a.search_query_edit)
+                .on_input_change(|a: &mut App, _tx: &mut Tx| {
+                    a.search_query = a.search_query_edit.text.trim().to_owned();
+                    a.core.revision += 1;
+                })
                 .on_submit(|a: &mut App, _tx: &mut Tx| {
                     let q = a.search_query_edit.text.trim().to_owned();
+                    a.search_query = q.clone();
                     if !q.is_empty() {
                         let cmd = a.core.request_search(q, None);
                         a.drain(cmd);
@@ -967,17 +1209,57 @@ pub fn search_pane(s: &App) -> El {
                 }))
             .child(chrome_icon(&rune_kit_core::glyphs::SEARCH, 18.0).key("search-field-icon")),
     );
+    let local: Vec<(model::Id, model::Id, model::User, String)> = {
+        let q = s.search_query.trim().to_lowercase();
+        if q.is_empty() {
+            Vec::new()
+        } else {
+            s.core
+                .timeline
+                .iter()
+                .rev()
+                .filter(|m| m.content.to_lowercase().contains(&q))
+                .take(64)
+                .map(|m| (m.channel, m.id, m.author.clone(), m.content.chars().take(120).collect::<String>()))
+                .collect()
+        }
+    };
     let hits: Vec<&model::SearchHit> = s.core.search.as_ref().and_then(|v| v.page.as_ref()).map(|p| p.hits.iter().collect()).unwrap_or_default();
-    if hits.is_empty() {
+    if hits.is_empty() && local.is_empty() {
         pane = pane.child(empty_state("No results yet", "Search the current conversation — results appear here."));
     }
     for (i, hit) in hits.iter().take(64).enumerate() {
+        let hit_id = hit.id;
+        let channel = hit.channel;
+        let author = hit.author.clone();
+        let excerpt = hit.excerpt.clone();
         pane = pane.child(
             col().key(format!("search-hit-{i}")).w_full().radius(8.0).fill(col_input()).px(12.0).py(10.0).gap(4.0)
+                .on_press(move |a: &mut App| {
+                    let cmd = a.core.open_search_hit(hit_id);
+                    a.drain(cmd);
+                    if a.core.channel(channel).is_some() { a.open_channel(channel); }
+                    a.core.revision += 1;
+                })
                 .child(row().w_full().gap(8.0).center_y()
-                    .child(avatar_tile(format!("hit-avatar-{i}"), &guild_initials(&hit.author.name), 32.0, col_sidebar()))
-                    .child(col().grow(1.0).child(body_text(hit.author.name.clone()).truncate().key("hit-author")).child(muted_text(crate::message_time_label(hit.id)).key("hit-time"))))
-                .child(muted_text(hit.excerpt.clone()).key("hit-excerpt")),
+                    .child(avatar_tile(format!("hit-avatar-{i}"), &guild_initials(&author.name), 32.0, col_sidebar()))
+                    .child(col().grow(1.0).child(body_text(author.name.clone()).truncate().key("hit-author")).child(muted_text(crate::message_time_label(hit_id)).key("hit-time"))))
+                .child(muted_text(excerpt).key("hit-excerpt")),
+        );
+    }
+    for (i, (channel, id, author, excerpt)) in local.iter().take(64).enumerate() {
+        let channel = *channel;
+        pane = pane.child(
+            col().key(format!("search-local-{i}")).w_full().radius(8.0).fill(col_input()).px(12.0).py(10.0).gap(4.0)
+                .on_press(move |a: &mut App| {
+                    a.open_channel(channel);
+                    a.search_pane_open = false;
+                    a.core.revision += 1;
+                })
+                .child(row().w_full().gap(8.0).center_y()
+                    .child(avatar_tile(format!("hit-avatar-{i}"), &guild_initials(&author.name), 32.0, col_sidebar()))
+                    .child(col().grow(1.0).child(body_text(author.name.clone()).truncate().key("hit-author")).child(muted_text(crate::message_time_label(*id)).key("hit-time"))))
+                .child(muted_text(excerpt.clone()).key("hit-excerpt")),
         );
     }
     pane
@@ -991,14 +1273,30 @@ pub fn pins_pane(s: &App) -> El {
             .child(el().key("pins-close").w(28.0).h(28.0).radius(14.0).fill(col_input()).center().on_press(|a: &mut App| { a.pins_pane_open = false; a.core.revision += 1; }).child(chrome_icon(&rune_kit_core::glyphs::CLOSE, 16.0).key("pins-close-icon"))),
     );
     let hits: Vec<&model::SearchHit> = s.core.search.as_ref().filter(|v| v.pins).and_then(|v| v.page.as_ref()).map(|p| p.hits.iter().collect()).unwrap_or_default();
-    if hits.is_empty() {
+    let local: Vec<(model::Id, model::Id, model::User, String)> = s.core.selected.map(|channel| {
+        s.core.timeline.iter().filter(|m| m.channel == channel && s.core.is_pinned(channel, m.id)).take(64)
+            .map(|m| (m.channel, m.id, m.author.clone(), m.content.chars().take(120).collect())).collect()
+    }).unwrap_or_default();
+    if hits.is_empty() && local.is_empty() {
         pane = pane.child(empty_state("No pinned messages", "Pinned messages will appear here."));
     }
     for (i, hit) in hits.iter().take(64).enumerate() {
+        let hit_id = hit.id;
+        let channel = hit.channel;
+        let author = hit.author.clone();
+        let excerpt = hit.excerpt.clone();
         pane = pane.child(
             row().key(format!("pin-{i}")).w_full().gap(10.0)
-                .child(avatar_tile(format!("pin-avatar-{i}"), &guild_initials(&hit.author.name), 40.0, col_input()))
-                .child(col().grow(1.0).child(body_text(hit.author.name.clone()).truncate().key("pin-author")).child(muted_text(hit.excerpt.clone()).key("pin-excerpt"))),
+                .on_press(move |a: &mut App| { let cmd = a.core.open_search_hit(hit_id); a.drain(cmd); if a.core.channel(channel).is_some() { a.open_channel(channel); } a.core.revision += 1; })
+                .child(avatar_tile(format!("pin-avatar-{i}"), &guild_initials(&author.name), 40.0, col_input()))
+                .child(col().grow(1.0).child(body_text(author.name.clone()).truncate().key("pin-author")).child(muted_text(excerpt).key("pin-excerpt"))),
+        );
+    }
+    for (i, (_channel, _id, author, excerpt)) in local.iter().take(64).enumerate() {
+        pane = pane.child(
+            row().key(format!("pin-local-{i}")).w_full().gap(10.0)
+                .child(avatar_tile(format!("pin-avatar-{i}"), &guild_initials(&author.name), 40.0, col_input()))
+                .child(col().grow(1.0).child(body_text(author.name.clone()).truncate().key("pin-author")).child(muted_text(excerpt.clone()).key("pin-excerpt"))),
         );
     }
     pane
@@ -1006,18 +1304,45 @@ pub fn pins_pane(s: &App) -> El {
 
 // ---------- Forum ----------
 
-pub fn forum_posts_page(s: &App) -> El {
+pub fn forum_posts_page(s: &App, with_header: bool) -> El {
     let forum_id = s.core.selected.filter(|id| s.core.is_forum(*id));
     let mut page = col().key("forum-page").w_full().grow(1.0).min_w(0.0).fill(col_main());
-    page = page.child(crate::channel_header(s));
+    if with_header {
+        page = page.child(crate::channel_header(s));
+    }
     let mut body = col().key("forum-body").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
     let mut inner = col().key("forum-inner").w_full().px(16.0).py(12.0).gap(12.0);
-    // Toolbar: New Post + sort toggle.
+    // Toolbar: New Post, search field, tag filter and sort toggle.
     inner = inner.child(
         row().key("forum-toolbar").w_full().gap(8.0).center_y()
-            .child(el().key("forum-new-post").radius(6.0).fill(crate::azure()).px(14.0).py(8.0).center().on_press(|a: &mut App| { a.forum_composer_open = true; a.core.revision += 1; }).child(body_text("New Post").color(col_strong()).key("forum-new-label")))
-            .child(el().key("forum-sort").radius(6.0).fill(col_input()).px(12.0).py(8.0).center().on_press(|a: &mut App| { a.forum_sort_activity = !a.forum_sort_activity; a.core.revision += 1; }).child(muted_text(if s.forum_sort_activity { "Activity" } else { "Created" }).key("forum-sort-label"))),
+            .child(el().key("forum-new-post").radius(6.0).fill(crate::azure()).px(14.0).py(8.0).center().on_press(|a: &mut App| { a.forum_composer_open = true; a.core.revision += 1; }).child(body_text(t("forum-composer-title")).color(col_strong()).key("forum-new-label")))
+            .child(row().key("forum-search").grow(1.0).h(34.0).radius(6.0).fill(col_input()).px(8.0).center_y()
+                .child(rune::text_input(&s.forum_query, TextStyle::new(14.0, 400.0)).key("forum-search-input").grow(1.0)
+                    .placeholder(t("search"), col_faint())
+                    .on_edit(|a: &mut App| &mut a.forum_query)))
+            .child(el().key("forum-sort").radius(6.0).fill(col_input()).px(12.0).py(8.0).center().on_press(|a: &mut App| { a.forum_sort_activity = !a.forum_sort_activity; a.core.revision += 1; }).child(muted_text(if s.forum_sort_activity { t("forum-sort-label-recent-activity") } else { t("forum-sort-label-creation-date") }).key("forum-sort-label"))),
     );
+    if let Some(forum) = forum_id {
+        let tags: Vec<model::forum::Tag> = s.core.forum_tags(forum).iter().take(16).cloned().collect();
+        if !tags.is_empty() {
+            let mut tag_row = row().key("forum-tags").w_full().gap(6.0).flex_wrap();
+            for tag in tags {
+                let id = tag.id;
+                let selected = s.forum_tag_filter == Some(id);
+                let name = tag.name.clone();
+                tag_row = tag_row.child(
+                    el().key(format!("forum-tag-{}", id.0)).radius(10.0).px(10.0).py(5.0).center()
+                        .fill(if selected { crate::azure() } else { col_input() })
+                        .on_press(move |a: &mut App| {
+                            a.forum_tag_filter = if a.forum_tag_filter == Some(id) { None } else { Some(id) };
+                            a.core.revision += 1;
+                        })
+                        .child(muted_text(name).color(if selected { col_strong() } else { col_muted() })),
+                );
+            }
+            inner = inner.child(tag_row);
+        }
+    }
     if s.forum_composer_open {
         let composer_card = col()
             .key("forum-composer")
@@ -1093,7 +1418,19 @@ pub fn forum_posts_page(s: &App) -> El {
             );
         inner = inner.child(composer_card);
     }
-    let posts: Vec<model::Channel> = forum_id.map(|f| s.core.forum_posts(f).into_iter().cloned().collect()).unwrap_or_default();
+    let mut posts: Vec<model::Channel> = forum_id.map(|f| s.core.forum_posts(f).into_iter().cloned().collect()).unwrap_or_default();
+    let q = s.forum_query.text.trim().to_lowercase();
+    if !q.is_empty() {
+        posts.retain(|p| p.name.to_lowercase().contains(&q));
+    }
+    if let Some(tag) = s.forum_tag_filter {
+        posts.retain(|p| s.core.post_tags(p).iter().any(|t| t.id == tag));
+    }
+    if s.forum_sort_activity {
+        posts.sort_by_key(|p| std::cmp::Reverse(p.last_message.map(|id| id.0).unwrap_or(0)));
+    } else {
+        posts.sort_by_key(|p| std::cmp::Reverse(p.id.0));
+    }
     if posts.is_empty() {
         inner = inner.child(empty_state(&t("forum-show-no-posts-loaded"), &t("forum-show-no-posts-match")));
     }
@@ -1115,6 +1452,10 @@ pub fn forum_posts_page(s: &App) -> El {
                         .child(row().gap(8.0).center_y()
                             .child(body_text(post.name.clone()).truncate().grow(1.0).key("forum-post-title"))
                             .child(if pinned { chrome_icon(&rune_kit_core::glyphs::STAR_FILLED, 16.0).color(crate::azure()).key("forum-pinned") } else { el().key("forum-pin-empty").w(0.0).h(0.0) }))
+                        .child(row().gap(4.0).flex_wrap().children(s.core.post_tags(post).into_iter().take(3).map(|tag| {
+                            el().key(format!("post-tag-{}", tag.id.0)).radius(8.0).px(6.0).py(2.0).fill(col_sidebar())
+                                .child(section_text(tag.name.clone()).color(col_muted()))
+                        })))
                         .child(muted_text(post.last_message.map(|id| crate::header_time_label(id)).unwrap_or_default()).key("forum-post-meta")),
                 )
                 .child(if is_new { el().key("forum-new-badge").radius(10.0).fill(Color::srgb(0xd22d39)).px(8.0).py(2.0).center().child(body_text("NEW").color(col_strong()).key("forum-new-label")) } else { el().key("forum-badge-empty").w(0.0).h(0.0) })
@@ -1126,9 +1467,11 @@ pub fn forum_posts_page(s: &App) -> El {
 
 // ---------- Voice detail ----------
 
-pub fn voice_detail_page(s: &App) -> El {
+pub fn voice_detail_page(s: &App, with_header: bool) -> El {
     let mut page = col().key("voice-stage").w_full().grow(1.0).min_w(0.0).fill(col_main());
-    page = page.child(crate::channel_header(s));
+    if with_header {
+        page = page.child(crate::channel_header(s));
+    }
     let mut body = col().key("voice-stage-body").w_full().grow(1.0).min_h(0.0).px(16.0).py(12.0).gap(12.0).scroll(ScrollSpec { stick_bottom: false });
     // Tiles from roster/call (reuse voice_stage grid spirit, larger tiles + controls row).
     if let Some(call) = &s.core.voice.active {
@@ -1161,15 +1504,185 @@ pub fn voice_detail_page(s: &App) -> El {
         }
         body = body.child(tile);
     }
-    // Controls row (mic/deafen/video/screen/leave affordances, display-only in demo).
-    body = body.child(
-        row().key("voice-controls").w_full().gap(8.0).center()
-            .child(el().key("vc-mute").w(48.0).h(48.0).radius(24.0).fill(col_input()).center().child(chrome_icon(&rune_kit_core::glyphs::MIC, 22.0).key("vc-mute-icon")))
-            .child(el().key("vc-deafen").w(48.0).h(48.0).radius(24.0).fill(col_input()).center().child(chrome_icon(&rune_kit_core::glyphs::INFO, 22.0).key("vc-deafen-icon")))
-            .child(el().key("vc-video").w(48.0).h(48.0).radius(24.0).fill(col_input()).center().child(chrome_icon(&rune_kit_core::glyphs::FILE_IMAGE, 22.0).key("vc-video-icon")))
-            .child(el().key("vc-leave").w(48.0).h(48.0).radius(24.0).fill(Color::srgb(0xef5561)).center().child(chrome_icon(&rune_kit_core::glyphs::CLOSE, 22.0).color(col_strong()).key("vc-leave-icon"))),
-    );
+    let selected_channel = s.core.selected.filter(|id| s.core.channel(*id).is_some_and(|c| c.is_guild_voice()));
+    let active = s.core.voice.active.as_ref().filter(|call| Some(call.channel) == selected_channel);
+    let mut controls = row().key("voice-controls").w_full().gap(8.0).center();
+    if let Some(call) = active {
+        let muted = call.self_muted();
+        let deafened = call.deafened;
+        let camera = call.camera;
+        controls = controls
+            .child(el().key("vc-mute").w(48.0).h(48.0).radius(24.0).fill(if muted { Color::srgb(0xef5561) } else { col_input() }).center()
+                .on_press(move |a: &mut App| {
+                    let (m, d) = match a.core.voice.active.as_ref() {
+                        Some(call) => client_core::voice::toggle_self_voice(call.muted, call.deafened, false),
+                        None => (false, false),
+                    };
+                    let cmd = a.core.set_call_mute(m, d);
+                    if cmd.is_none() { a.notify(a.core.status.to_owned()); }
+                    a.drain(cmd);
+                    a.core.revision += 1;
+                })
+                .child(chrome_icon(&rune_kit_core::glyphs::MIC, 22.0).key("vc-mute-icon")))
+            .child(el().key("vc-deafen").w(48.0).h(48.0).radius(24.0).fill(if deafened { Color::srgb(0xef5561) } else { col_input() }).center()
+                .on_press(move |a: &mut App| {
+                    let (m, d) = match a.core.voice.active.as_ref() {
+                        Some(call) => client_core::voice::toggle_self_voice(call.muted, call.deafened, true),
+                        None => (false, false),
+                    };
+                    let cmd = a.core.set_call_mute(m, d);
+                    if cmd.is_none() { a.notify(a.core.status.to_owned()); }
+                    a.drain(cmd);
+                    a.core.revision += 1;
+                })
+                .child(chrome_icon(&rune_kit_core::glyphs::INFO, 22.0).key("vc-deafen-icon")))
+            .child(el().key("vc-video").w(48.0).h(48.0).radius(24.0).fill(if camera { crate::azure() } else { col_input() }).center()
+                .on_press(move |a: &mut App| {
+                    let cmd = a.core.set_call_camera(!camera);
+                    if cmd.is_none() { a.notify(a.core.status.to_owned()); }
+                    a.drain(cmd);
+                    a.core.revision += 1;
+                })
+                .child(chrome_icon(&rune_kit_core::glyphs::FILE_IMAGE, 22.0).key("vc-video-icon")))
+            .child(el().key("vc-leave").w(48.0).h(48.0).radius(24.0).fill(Color::srgb(0xef5561)).center()
+                .on_press(|a: &mut App| {
+                    let cmd = a.core.leave_call();
+                    if cmd.is_none() { a.notify(a.core.status.to_owned()); }
+                    a.drain(cmd);
+                    a.core.revision += 1;
+                })
+                .child(chrome_icon(&rune_kit_core::glyphs::CLOSE, 22.0).color(col_strong()).key("vc-leave-icon")));
+    } else {
+        let label = if selected_channel.is_some_and(|id| s.core.is_stage_channel(id)) {
+            t("stage-speak-on-stage")
+        } else {
+            t("invites-show-join-voice")
+        };
+        let mut join = el().key("vc-join").radius(8.0).fill(crate::azure()).px(16.0).py(10.0).center()
+            .child(body_text(label).color(col_strong()).key("vc-join-label"));
+        if let Some(channel) = selected_channel {
+            join = join.on_press(move |a: &mut App| {
+                let cmd = if a.core.is_stage_channel(channel) {
+                    a.core.request_to_speak(channel, true)
+                } else {
+                    a.core.start_call(channel, false)
+                };
+                if cmd.is_none() { a.notify(a.core.status.to_owned()); }
+                a.drain(cmd);
+                a.core.revision += 1;
+            });
+        }
+        controls = controls.child(join);
+    }
+    body = body.child(controls);
     page.child(body)
+}
+
+// ---------- Profile pane (clicked user/member) ----------
+
+pub fn profile_pane(s: &App, user: &model::User) -> El {
+    let profile = s.core.profile.as_ref().filter(|v| v.user == user.id).and_then(|v| v.data.clone());
+    let bio = profile.as_ref().map(|p| p.bio.clone()).unwrap_or_default();
+    let pronouns = profile.as_ref().map(|p| p.pronouns.clone()).unwrap_or_default();
+    let blocked = s.core.user_blocked(user.id);
+    let is_friend = s.core.friend(user.id).is_some();
+    let self_user = s.core.user.as_ref().is_some_and(|u| u.id == user.id);
+    let guild = s.core.channel(s.core.selected.unwrap_or(model::Id(0))).and_then(|c| c.guild);
+    let mut roles: Vec<String> = Vec::new();
+    if let Some(g) = guild
+        && let Some(members) = &s.core.members
+    {
+        for slot in members.slots.iter().flatten() {
+            if let model::MemberSlot::Person(m) = slot
+                && m.user.id == user.id
+                && let Some(all) = s.core.guild_roles(g)
+            {
+                for rid in &m.roles {
+                    if let Some(role) = all.iter().find(|r| r.id == *rid) {
+                        roles.push(role.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    let uid = user.id;
+    let user_for_msg = user.clone();
+    let user_for_friend = user.clone();
+    let mut pane = col().key("profile-pane").w(340.0).h_full().fill(col_main()).px(16.0).py(16.0).gap(12.0);
+    let mut card = col().key("profile-card").w_full().radius(12.0).fill(col_input()).px(16.0).py(16.0).gap(10.0)
+        .child(el().key("profile-banner").w_full().h(72.0).radius(8.0).fill(crate::azure()).center())
+        .child(row().w_full().gap(12.0).center_y()
+            .child(avatar_tile("profile-avatar".into(), &guild_initials(&user.name), 80.0, col_sidebar()))
+            .child(col().grow(1.0).gap(2.0)
+                .child(text(user.name.clone()).font(TextStyle::new(18.0, 600.0)).color(col_strong()).key("profile-name"))
+                .child(muted_text(user.username.as_deref().map(|u| format!("@{u}")).unwrap_or_default()).key("profile-username"))
+                .child(if pronouns.is_empty() { el().key("profile-pronouns-empty").w(0.0).h(0.0) } else { muted_text(pronouns).key("profile-pronouns") })));
+    if !bio.is_empty() {
+        card = card.child(muted_text(bio).key("profile-bio"));
+    }
+    if !roles.is_empty() {
+        card = card.child(muted_text(roles.join(" · ")).key("profile-roles"));
+    }
+    let mut actions = row().w_full().gap(8.0).flex_wrap();
+    if !self_user && blocked != Some(true) {
+        actions = actions.child(
+            el().key("profile-message").radius(6.0).fill(crate::azure()).px(14.0).py(8.0).center()
+                .on_press(move |a: &mut App| {
+                    let cmd = a.core.open_user_dm(&user_for_msg).or_else(|| a.core.open_friend_dm(uid));
+                    if cmd.is_none() { a.notify(a.core.user_action_status().unwrap_or(a.core.status).to_owned()); }
+                    a.drain(cmd);
+                    if let Some(ch) = a.core.channels.iter().find(|c| c.guild.is_none() && c.kind == 1 && c.recipients.len() == 1 && c.recipients[0].id == uid).map(|c| c.id) {
+                        a.open_channel(ch);
+                    }
+                    a.profile_pane = None;
+                    a.core.revision += 1;
+                })
+                .child(body_text(t("profiles-show-message")).color(col_strong()).key("profile-message-label")),
+        );
+    }
+    if !self_user {
+        let friend_label = if is_friend { t("profiles-friend-action-remove") } else { t("profiles-friend-action-accept") };
+        actions = actions.child(
+            el().key("profile-friend").radius(6.0).fill(col_selected()).px(14.0).py(8.0).center()
+                .on_press(move |a: &mut App| {
+                    let cmd = if a.core.friend(uid).is_some() {
+                        a.core.remove_friend(uid)
+                    } else {
+                        a.core.add_profile_friend(uid).or_else(|| {
+                            let handle = user_for_friend.username.as_deref().unwrap_or(&user_for_friend.name).to_owned();
+                            a.core.add_friend(&handle)
+                        })
+                    };
+                    if cmd.is_none() { a.notify(a.core.user_action_status().unwrap_or(a.core.status).to_owned()); }
+                    a.drain(cmd);
+                    a.core.revision += 1;
+                })
+                .child(body_text(friend_label).key("profile-friend-label")),
+        );
+        let block_label = if blocked == Some(true) { t("profiles-more-menu-unblock") } else { t("profiles-more-menu-block") };
+        actions = actions.child(
+            el().key("profile-block").radius(6.0).fill(if blocked == Some(true) { Color::srgb(0xef5561) } else { col_input() }).px(14.0).py(8.0).center()
+                .on_press(move |a: &mut App| {
+                    let blocked = a.core.user_blocked(uid) == Some(true);
+                    let cmd = a.core.set_user_blocked(uid, !blocked);
+                    if cmd.is_none() { a.notify(a.core.user_action_status().unwrap_or(a.core.status).to_owned()); }
+                    a.drain(cmd);
+                    a.core.revision += 1;
+                })
+                .child(body_text(block_label).key("profile-block-label")),
+        );
+    }
+    actions = actions.child(
+        el().key("profile-close").radius(6.0).fill(col_input()).px(14.0).py(8.0).center()
+            .on_press(|a: &mut App| { a.profile_pane = None; a.core.revision += 1; })
+            .child(body_text(t("forwarding-show-cancel")).key("profile-close-label")),
+    );
+    card = card.child(actions);
+    if let Some(status) = s.core.user_action_status() {
+        card = card.child(muted_text(status.to_owned()).key("profile-status"));
+    }
+    pane = pane.child(card);
+    pane
 }
 
 // ---------- DM profile pane ----------
@@ -1193,10 +1706,13 @@ pub fn dm_profile_pane(s: &App, user: &model::User) -> El {
 
 // ---------- Thread view ----------
 
-pub fn thread_page(s: &App, cx: &mut Cx<App>) -> El {
+pub fn thread_page(s: &App, cx: &mut Cx<App>, with_header: bool) -> El {
     // A thread channel renders through the normal conversation timeline;
     // this adds the starter header (Discord thread chrome) above it.
     let mut page = col().key("thread-page").w_full().grow(1.0).min_w(0.0).fill(col_main());
+    if with_header {
+        page = page.child(crate::channel_header(s));
+    }
     let (title, starter) = match s.core.selected.and_then(|id| s.core.channel(id)) {
         Some(ch) => {
             let starter = ch.parent_id.and_then(|p| s.core.channel(p)).map(|p| p.name.clone()).unwrap_or_default();
@@ -1229,7 +1745,7 @@ pub fn thread_page(s: &App, cx: &mut Cx<App>) -> El {
             );
         }
     }
-    page = page.child(head).child(hairline_h()).child(crate::conversation(s, cx));
+    page = page.child(head).child(hairline_h()).child(crate::conversation_inner(s, cx, false));
     page
 }
 

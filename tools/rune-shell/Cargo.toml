@@ -14,6 +14,9 @@ publish = false
 # manifest) until the Q1 gate passes.
 [dependencies]
 rune = { path = "../../vendor/rune/crates/rune", default-features = false, features = ["accessibility", "dbus", "hunspell", "media", "png", "x11"] }
+# Vector glyph catalog for shell chrome icons (mic/search/plus/etc.);
+# Hanken Grotesk has no emoji coverage, so emoji text placeholders tofu.
+rune-kit-core = { path = "../../vendor/rune/crates/rune-kit-core", default-features = false }
 # Real state seam (option b, RFC journal J8): the vendored manifests no
 # longer inherit from a workspace root, so this standalone workspace can
 # depend on the shipped crates in one graph. client-core is the single

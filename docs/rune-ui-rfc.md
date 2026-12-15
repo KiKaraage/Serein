@@ -1452,3 +1452,63 @@ layout verification must use the host binary, not the sandbox binary —
 the sandbox binary's headless path needs a display socket (Xvfb/Wayland
 compositor) that this host does not provide. No code changed; outputs
 in `/tmp/headless-layout/` (regenerable), shell target reclaimed.
+
+### J24 — 2026-12-15: proper Discord skeleton (shell-only look fixed)
+
+Owner feedback on the J23 snaps: they read as a text dump, not Discord,
+and the layout tests only asserted key presence. The shell surfaces
+were transparent/unpadded (one black void), text was unclipped (guild/
+channel names bled over the conversation column: `guild-10` text
+120.85pt in a 56pt box, `channel-42` 332.77pt in the 240pt sidebar),
+the narrow nav used `.w_full()` per child (pushing `nav-chat`/
+`nav-settings` offscreen at x=360/720), and the seeded demo had no
+members (dead 240pt column). Fixed in `tools/rune-shell/src/main.rs`:
+
+- Discord dark surfaces with per-column fills (`#1e1f22` rail, `#2b2d31`
+  sidebar/members, `#313338` main, `#383a40` composer input), padding/
+  gaps, rounded selected/hover rows, truncated single-line labels
+  (`.truncate()`) so nothing bleeds; sidebar scrolls (`sidebar-body`).
+- Proper skeleton matching the egui reference: rail gets a home/DMs
+  pill (`guild-home` @), separator, guild initial avatars (azure
+  selected), and a `+` add pill; sidebar gets a guild header
+  (`Synthetic workspace` + chevron), `FAVORITES` shortcut, categorized
+  sections from kind-4 channels (`WELCOME`, `CONVERSATIONS`) with
+  children by `parent_id` sorted by `position` (voice `#`→speaker
+  glyph rows included), then unparented/tail channels each emitted
+  once, and a bottom user panel (avatar, name, `Offline preview`,
+  mic/headphones/settings icons). Conversation gets a channel header
+  (`# getting-started | Synthetic workspace` + thread/bell/pin/
+  members/search/inbox/help actions), message rows become avatar +
+  author/timestamp line + body (`avatar-<id>`, snowflake-derived
+  `MM/DD/YYYY HH:MM` timestamps, reaction chips via `reaction_row`),
+  and the composer becomes a rounded input row with `+`, placeholder
+  `Message #<channel>`, and gift/GIF/emoji actions. Demo members are
+  seeded in `App::seeded` when absent (fixture-only) so the wide
+  right column is not dead space.
+- Chrome icons are real vectors now: emoji text placeholders tofu’d in
+  Hanken Grotesk (no emoji coverage), so the shell depends on
+  `rune-kit-core` (default-features off) and draws
+  `rune::icon(&glyphs::MIC/SEARCH/PLUS/STAR/..., size)` tinted muted;
+  initials skip parenthetical qualifiers (`Robin (synthetic)` → `R`,
+  `Synthetic workspace` → `SW`). Composer placeholder is vertically
+  centered (`.align_y(Align::Center)`).
+- Tests tightened to geometry, not presence: wide test pins column
+  abutment/full-height/right-edge, ≥3 seeded member rows, skeleton
+  keys (`guild-header`, `section-favorites`, ≥3 `section-*`,
+  `user-panel`, `channel-header`, `avatar-*`, `guild-home`), and
+  `assert_no_text_overflow` (no `text` leaf past its column's right
+  edge); narrow test pins the three nav thirds (x=0/120/240, w=120).
+  One regression caught en route: the header action key
+  `header-members` matched `path.ends_with("members")` in the stepped-
+  hiding check — renamed to `header-member-list`.
+
+Re-validation (serial, cold): shell tests **30/30** (`cargo test
+--locked`, EXIT:0); headless `--snap` at 1120×760 and 360×640 exit 0
+(`/tmp/headless-layout3/`). The wide snap now reads as Discord:
+categorized sidebar with selected `# getting-started`, channel header
+with actions, avatar message rows with timestamps, member list with
+presence dots, user panel, and a proper composer row. Remaining
+known gaps (not skeleton): header action icons reuse INFO/STAR where
+the catalog has no bell/pin/inbox/threads glyph; the `@𝖘𝖓𝖎𝖎𝖝.`
+mention pill still tofus (mathematical-alphanumeric glyphs absent
+from Hanken — fixture name, not layout). Nothing pushed.

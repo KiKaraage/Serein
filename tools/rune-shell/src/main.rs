@@ -115,13 +115,35 @@ mod fonts {
 
 use rune::{
     Align, AppSpec, Color, Cx, El, GrowthSpec, Phase, Pixels, PointerEvent, ScrollSpec,
-    Side, TextEdit, TextStyle, Tx, col, el, memo, row, text, text_input,
+    Side, TextEdit, TextStyle, Tx, col, el, icon, memo, row, text, text_input,
 };
+use rune_kit_core::glyphs;
 use std::borrow::Cow;
 
 /// Serein azure house accent (crates/ui/src/design.rs).
 fn azure() -> Color {
     Color::srgb(0x1a72e8)
+}
+
+// Discord surface palette (dark theme): distinct fills per column so the
+// shell reads as Discord chrome instead of one black void (J23 follow-up).
+fn col_rail() -> Color { Color::srgb(0x1e1f22) }
+fn col_sidebar() -> Color { Color::srgb(0x2b2d31) }
+fn col_main() -> Color { Color::srgb(0x313338) }
+fn col_hover() -> Color { Color::srgb(0x2e3138) }
+fn col_selected() -> Color { Color::srgb(0x404249) }
+fn col_muted() -> Color { Color::srgb(0x949ba4) }
+fn col_faint() -> Color { Color::srgb(0x6d6f78) }
+fn col_input() -> Color { Color::srgb(0x383a40) }
+
+fn body_text(s: impl Into<String>) -> El {
+    text(s.into()).font(TextStyle::new(15.0, 400.0))
+}
+fn muted_text(s: impl Into<String>) -> El {
+    text(s.into()).font(TextStyle::new(13.0, 400.0))
+}
+fn section_text(s: impl Into<String>) -> El {
+    text(s.into()).font(TextStyle::new(11.0, 600.0))
 }
 
 /// Narrow breakpoint in points (owner-set; differs from opencode-rune's 768).
@@ -193,6 +215,52 @@ impl App {
     }
 
     fn seeded(mut core: client_core::State) -> Self {
+        // Synthetic member list for the demo landing (the shipped demo
+        // fixture seeds none, which left a dead empty column at wide
+        // widths — J23 follow-up). Fixture-only, offline; mirrors the
+        // shipped ui test shape.
+        if core.members.is_none() {
+            let member = |id: u64, name: &str, status: Option<&str>| {
+                model::MemberSlot::Person(model::Member {
+                    user: model::User {
+                        id: model::Id(id),
+                        name: name.into(),
+                        avatar: None,
+                        webhook: false,
+                        kind: Default::default(),
+                        discriminator: 0,
+                        username: None,
+                        primary_guild: None,
+                        cosmetics: None,
+                    },
+                    nick: None,
+                    roles: vec![],
+                    status: status.map(Into::into),
+                    custom_status: None,
+                    activities: vec![],
+                    clients: Default::default(),
+                })
+            };
+            let guild = core.guilds.first().map(|g| g.id);
+            core.members = Some(model::MemberList {
+                guild,
+                channel: model::Id(20),
+                request: 1,
+                start: 0,
+                slots: vec![
+                    Some(model::MemberSlot::Group("online".into())),
+                    Some(member(1, "You (synthetic)", Some("online"))),
+                    Some(member(2, "Robin (synthetic)", Some("idle"))),
+                    Some(model::MemberSlot::Group("offline".into())),
+                    Some(member(3, "Fern (synthetic)", None)),
+                ],
+                total: 5,
+                lazy: false,
+                freshness: model::Freshness::Fresh,
+                groups: vec![("online".into(), 2), ("offline".into(), 1)],
+                ranges: vec![],
+            });
+        }
         // Open the demo guild's first text channel so the conversation has
         // content on first frame (mirrors the egui demo's landing).
         let first_text = core
@@ -539,44 +607,196 @@ fn embed_cards(message: &model::Message) -> Vec<El> {
     cards
 }
 
+fn guild_initials(name: &str) -> String {
+    // First letter of the first two alphanumeric words ("Robin (synthetic)" -> "R",
+    // "Synthetic workspace" -> "SW"); parenthetical qualifiers don't count.
+    let mut out = String::with_capacity(2);
+    for word in name.split_whitespace() {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        if word.is_empty() {
+            continue;
+        }
+        if let Some(c) = word.chars().next() {
+            out.push(c);
+        }
+        if out.chars().count() >= 2 {
+            break;
+        }
+    }
+    if out.is_empty() { "?".into() } else { out.to_uppercase() }
+}
+
+fn avatar_tile(key: String, initials: &str, size: f32, fill: Color) -> El {
+    el()
+        .key(key)
+        .w(size)
+        .h(size)
+        .radius(size / 2.0)
+        .fill(fill)
+        .center()
+        .child(text(initials.to_owned()).truncate())
+}
+
+fn section_header(key: &str, label: String) -> El {
+    el()
+        .key(key.to_owned())
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .center_y()
+        .child(section_text(label).color(col_faint()).truncate().key("section-label"))
+}
+
+fn chrome_icon(glyph: &'static rune::Icon, size: f32) -> El {
+    rune::icon(glyph, size).color(col_muted())
+}
 fn guild_rail(s: &App) -> El {
-    let mut rail = col().key("rail").w(72.0).h_full().fill(azure());
+    let mut rail = col().key("rail").w(72.0).h_full().fill(col_rail()).px(12.0).py(12.0).gap(8.0).items_center();
+    // Home / DMs entry (Discord's top rail pill).
+    rail = rail.child(
+        avatar_tile("guild-home".into(), "@", 48.0, col_sidebar())
+            .on_press(|a: &mut App| a.page = Page::Channels),
+    );
+    rail = rail.child(el().key("rail-separator").w(32.0).h(2.0).radius(1.0).fill(col_selected()));
     for guild in &s.core.guilds {
         rail = rail.child(
-            el()
-                .key(format!("guild-{}", guild.id.0))
-                .w(56.0)
-                .h(56.0)
-                .child(text(guild.name.clone())),
+            avatar_tile(
+                format!("guild-{}", guild.id.0),
+                &guild_initials(&guild.name),
+                48.0,
+                azure(),
+            ),
         );
     }
+    rail = rail.child(
+        el()
+            .key("guild-add")
+            .w(48.0)
+            .h(48.0)
+            .radius(24.0)
+            .fill(col_rail())
+            .center()
+            .child(text("+").truncate()),
+    );
     rail
+}
+
+fn channel_row(s_selected: Option<model::Id>, channel: &model::Channel) -> El {
+    let id = channel.id;
+    let is_sel = Some(id) == s_selected;
+    let glyph = match channel.kind {
+        2 | 13 => "♪",
+        15 => "#",
+        11 | 12 => "#",
+        _ => "#",
+    };
+    let label = if channel.kind == 2 || channel.kind == 13 {
+        channel.name.clone()
+    } else {
+        format!("{glyph} {}", channel.name)
+    };
+    let row_el = el()
+        .key(format!("channel-{}", id.0))
+        .w_full()
+        .h(32.0)
+        .radius(6.0)
+        .px(8.0)
+        .center_y()
+        .on_press(move |a: &mut App| a.open_channel(id))
+        .on_long_press(move |a: &mut App, _ev: PointerEvent, _tx: &mut Tx| {
+            a.page = Page::Settings;
+        })
+        .child(body_text(label).truncate().color(if is_sel { Color::srgb(0xffffff) } else { col_muted() }));
+    if is_sel {
+        row_el.fill(col_selected())
+    } else {
+        row_el
+    }
+}
+
+fn user_panel(s: &App) -> El {
+    let (name, status) = match &s.core.user {
+        Some(u) => (u.name.clone(), "Offline preview"),
+        None => ("You (synthetic)".to_owned(), "Offline preview"),
+    };
+    col()
+        .key("user-panel")
+        .w_full()
+        .h(52.0)
+        .fill(Color::srgb(0x232428))
+        .px(8.0)
+        .center_y()
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(avatar_tile("user-avatar".into(), &guild_initials(&name), 32.0, azure()))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .child(muted_text(name).truncate().color(Color::srgb(0xffffff)).key("user-name"))
+                        .child(muted_text(status).truncate().color(col_muted()).key("user-status")),
+                )
+                .child(chrome_icon(&glyphs::MIC, 18.0).key("user-mic"))
+                .child(chrome_icon(&glyphs::INFO, 18.0).key("user-headphones"))
+                .child(chrome_icon(&glyphs::STAR, 18.0).key("user-settings")),
+        )
 }
 
 fn channel_list(s: &App) -> El {
     let selected = s.core.selected;
-    let mut list = col().key("sidebar").h_full();
-    for channel in &s.core.channels {
-        if channel.guild.is_none() || !channel.supports_text() {
-            continue;
-        }
-        let id = channel.id;
-        let label = format!("# {}", channel.name);
-        let row_el = el()
-            .key(format!("channel-{}", id.0))
+    let guild = s.core.guilds.first();
+    let mut list = col().key("sidebar").h_full().fill(col_sidebar());
+    // Guild header (name + chevron), Discord's sidebar top bar.
+    let guild_name = guild.map(|g| g.name.clone()).unwrap_or_default();
+    list = list.child(
+        el()
+            .key("guild-header")
             .w_full()
-            .h(36.0)
-            .on_press(move |a: &mut App| a.open_channel(id))
-            .on_long_press(move |a: &mut App, _ev: PointerEvent, _tx: &mut Tx| {
-                a.page = Page::Settings;
-            })
-            .child(text(label));
-        list = list.child(if Some(id) == selected {
-            row_el.fill(azure())
-        } else {
-            row_el
-        });
+            .h(48.0)
+            .px(16.0)
+            .center_y()
+            .child(body_text(guild_name.clone()).truncate().grow(1.0).color(Color::srgb(0xffffff)).key("guild-name"))
+            .child(muted_text("⌄").key("guild-chevron")),
+    );
+    let mut body = col().key("sidebar-body").w_full().grow(1.0).min_h(0.0).px(8.0).py(12.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
+    body = body.child(section_header("section-favorites", "FAVORITES".into()));
+    if let Some(sel) = selected.and_then(|id| s.core.channels.iter().find(|c| c.id == id)) {
+        body = body.child(channel_row(selected, sel));
     }
+    // Categorized sections (kind 4), unparented channels, then any
+    // remaining parented/thread channels — each emitted exactly once
+    // below. FAVORITES above is a shortcut duplicate, not an emission,
+    // so the selected channel still appears under its real category.
+    let mut emitted: std::collections::HashSet<model::Id> = std::collections::HashSet::new();
+    let mut cats: Vec<&model::Channel> = s.core.channels.iter().filter(|c| c.guild.is_some() && c.kind == 4).collect();
+    cats.sort_by_key(|c| c.position);
+    for cat in &cats {
+        body = body.child(section_header(&format!("section-{}", cat.id.0), cat.name.to_uppercase()));
+        let mut kids: Vec<&model::Channel> = s.core.channels.iter().filter(|c| c.parent_id == Some(cat.id)).collect();
+        kids.sort_by_key(|c| c.position);
+        for kid in kids {
+            if emitted.insert(kid.id) {
+                body = body.child(channel_row(selected, kid));
+            }
+        }
+    }
+    let mut rest: Vec<&model::Channel> = s.core.channels.iter().filter(|c| c.guild.is_some() && c.kind != 4 && c.parent_id.is_none()).collect();
+    rest.sort_by_key(|c| c.position);
+    for c in rest {
+        if emitted.insert(c.id) {
+            body = body.child(channel_row(selected, c));
+        }
+    }
+    let mut tail: Vec<&model::Channel> = s.core.channels.iter().filter(|c| c.guild.is_some() && c.kind != 4).collect();
+    tail.sort_by_key(|c| c.position);
+    for c in tail {
+        if emitted.insert(c.id) {
+            body = body.child(channel_row(selected, c));
+        }
+    }
+    list = list.child(body).child(user_panel(s));
     list
 }
 
@@ -585,7 +805,7 @@ fn channel_list(s: &App) -> El {
 /// rows with nick-or-name + status dot. Bounded at 64 slots rendered;
 /// lazy loading for >200-member guilds is a later surface.
 fn member_list(s: &App) -> El {
-    let mut list = col().key("members").w(240.0).h_full();
+    let mut list = col().key("members").w(240.0).h_full().fill(col_sidebar()).px(8.0).py(12.0).gap(2.0);
     if let Some(members) = &s.core.members {
         for slot in members.slots.iter().take(64) {
             match slot {
@@ -595,7 +815,9 @@ fn member_list(s: &App) -> El {
                             .key("member-group")
                             .w_full()
                             .h(28.0)
-                            .child(text(label.clone()).key("group-label")),
+                            .px(8.0)
+                            .center_y()
+                            .child(section_text(label.clone().to_uppercase()).color(col_faint()).key("group-label")),
                     );
                 }
                 Some(model::MemberSlot::Person(member)) => {
@@ -603,11 +825,18 @@ fn member_list(s: &App) -> El {
                         .nick
                         .clone()
                         .unwrap_or_else(|| member.user.name.clone());
-                    let mut row_el = el()
+                    let mut row_el = row()
                         .key(format!("member-{}", member.user.id.0))
                         .w_full()
                         .h(36.0)
-                        .child(text(name).key("member-name"));
+                        .radius(6.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            avatar_tile(format!("member-avatar-{}", member.user.id.0), &guild_initials(&name), 28.0, col_main()),
+                        )
+                        .child(body_text(name).truncate().grow(1.0));
                     let dot = match member.status.as_deref() {
                         Some("online") => Color::srgb(0x23a55a),
                         Some("idle") => Color::srgb(0xf0b232),
@@ -615,11 +844,11 @@ fn member_list(s: &App) -> El {
                         _ => Color::srgb(0x80848e),
                     };
                     row_el = row_el.child(
-                        el().key("presence-dot").w(10.0).h(10.0).fill(dot),
+                        el().key("presence-dot").w(10.0).h(10.0).radius(5.0).fill(dot),
                     );
                     if let Some(cs) = &member.custom_status {
                         if !cs.is_empty() {
-                            row_el = row_el.child(text(cs.clone()).key("custom-status"));
+                            row_el = row_el.child(muted_text(cs.clone()).truncate().key("custom-status"));
                         }
                     }
                     list = list.child(row_el);
@@ -629,6 +858,78 @@ fn member_list(s: &App) -> El {
         }
     }
     list
+}
+
+fn message_time_label(id: model::Id) -> String {
+    // Discord snowflake: ms since the Discord epoch in the high bits.
+    const EPOCH_MS: i64 = 1_420_070_400_000;
+    let ms = (id.0 >> 22) as i64 + EPOCH_MS;
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{:02}/{:02}/{year} {:02}:{:02}", m, d, tod / 3600, (tod % 3600) / 60)
+}
+
+fn reaction_row(message: &model::Message) -> Option<El> {
+    let reactions = message.reactions.as_ref()?;
+    if reactions.is_empty() {
+        return None;
+    }
+    let mut row_el = row().key("reactions").gap(4.0).py(2.0);
+    for (i, r) in reactions.iter().take(20).enumerate() {
+        let label = r.emoji.label();
+        let chip = el()
+            .key(format!("reaction-{i}"))
+            .h(24.0)
+            .radius(6.0)
+            .px(8.0)
+            .center_y()
+            .fill(if r.me { Color::srgb(0x3d4a7a) } else { col_sidebar() })
+            .child(muted_text(format!("{label} {}", r.count)).truncate());
+        row_el = row_el.child(chip);
+    }
+    Some(row_el)
+}
+
+fn channel_header(s: &App) -> El {
+    let selected = s.core.selected;
+    let (glyph, name, topic) = match selected.and_then(|id| s.core.channel(id)) {
+        Some(ch) => {
+            let g = if ch.kind == 2 || ch.kind == 13 { "🔊" } else { "#" };
+            (g, ch.name.clone(), "Synthetic workspace")
+        }
+        None => ("#", String::new(), "Synthetic workspace"),
+    };
+    row()
+        .key("channel-header")
+        .w_full()
+        .h(48.0)
+        .px(16.0)
+        .gap(8.0)
+        .center_y()
+        .fill(col_main())
+        .child(text(glyph).font(TextStyle::new(18.0, 600.0)).color(col_muted()).key("header-glyph"))
+        .child(body_text(name).truncate().color(Color::srgb(0xffffff)).key("header-name"))
+        .child(el().key("header-separator").w(1.0).h(24.0).fill(col_selected()))
+        .child(muted_text(topic).truncate().grow(1.0).key("header-topic"))
+        .child(chrome_icon(&glyphs::INFO, 20.0).key("header-threads"))
+        .child(chrome_icon(&glyphs::INFO, 20.0).key("header-notifications"))
+        .child(chrome_icon(&glyphs::STAR, 20.0).key("header-pins"))
+        .child(chrome_icon(&glyphs::INFO, 20.0).key("header-member-list"))
+        .child(chrome_icon(&glyphs::SEARCH, 20.0).key("header-search"))
+        .child(chrome_icon(&glyphs::INFO, 20.0).key("header-inbox"))
+        .child(muted_text("?").key("header-help"))
 }
 
 fn conversation(s: &App, cx: &mut Cx<App>) -> El {
@@ -677,11 +978,33 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                     let body = markdown::render(&parsed, resolve);
                     let extras = embed_cards(&shared);
                     memo(format!("msg-{}", id.0), (id.0, rev), move || {
-                        let mut row_el = col()
+                        let author_name = shared.author.name.clone();
+                        let author_initials = guild_initials(&author_name);
+                        let stamp = message_time_label(id);
+                        let mut text_col = col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                row()
+                                    .key("author-line")
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(text(author_name).font(TextStyle::new(15.0, 600.0)).truncate().key("author"))
+                                    .child(muted_text(stamp).color(col_faint()).key("timestamp")),
+                            )
+                            .child(body.key("body"));
+                        if let Some(reactions) = reaction_row(&shared) {
+                            text_col = text_col.child(reactions);
+                        }
+                        let mut row_el = row()
                             .key(format!("msg-{}", id.0))
                             .w_full()
-                            .child(text(shared.author.name.clone()).key("author"))
-                            .child(body.key("body"));
+                            .px(16.0)
+                            .py(6.0)
+                            .gap(16.0)
+                            .child(avatar_tile(format!("avatar-{}", shared.author.id.0), &author_initials, 40.0, col_sidebar()))
+                            .child(text_col);
                         for card in extras {
                             row_el = row_el.child(card);
                         }
@@ -719,12 +1042,22 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
                 .virtual_row_estimates_version(revision),
         );
     let pill_images = s.pill_images.clone();
-    let input = text_input(&s.draft, TextStyle::new(16.0, 400.0))
+    let chan_name = s.core.selected.and_then(|id| s.core.channel(id)).map(|c| c.name.clone()).unwrap_or_default();
+    let placeholder = if chan_name.is_empty() {
+        "Message".to_owned()
+    } else {
+        format!("Message #{chan_name}")
+    };
+    let input = text_input(&s.draft, TextStyle::new(15.0, 400.0))
         .key("composer-input")
+        .h(44.0)
+        .grow(1.0)
+        .placeholder(placeholder, col_faint())
+        .align_y(Align::Center)
         .pill_inline_image(move |id| composer::pill_image(id, &pill_images))
         .on_edit(|a: &mut App| &mut a.draft)
         .on_submit(|a: &mut App, tx: &mut Tx| a.submit_draft(tx));
-    let mut composer_col = col().key("composer").w_full();
+    let mut composer_col = col().key("composer").w_full().px(16.0).py(12.0);
     if let Some(query) = composer::detect_query(&s.draft) {
         if let Some(channel) = s.core.selected {
             let cands = composer::candidates(&s.core, channel, &query);
@@ -756,8 +1089,22 @@ fn conversation(s: &App, cx: &mut Cx<App>) -> El {
             }
         }
     }
-    let composer = composer_col.child(input);
-    let mut body = col().key("conversation").grow(1.0).child(scroll).child(composer);
+    let composer_input_row = row()
+        .key("composer-input-row")
+        .w_full()
+        .h(44.0)
+        .radius(8.0)
+        .fill(col_input())
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(chrome_icon(&glyphs::PLUS, 20.0).key("composer-plus"))
+        .child(input)
+        .child(chrome_icon(&glyphs::STAR, 20.0).key("composer-gift"))
+        .child(muted_text("GIF").key("composer-gif"))
+        .child(chrome_icon(&glyphs::STAR_FILLED, 20.0).key("composer-emoji"));
+    let composer = composer_col.child(composer_input_row);
+    let mut body = col().key("conversation").grow(1.0).min_w(0.0).fill(col_main()).child(channel_header(s)).child(scroll).child(composer);
     if let Some(target) = s.hovered {
         // Root-mounted anchored toolbar overlapping the row above (spike 6):
         // escapes the scroll clip, flips inside the window at the top row.
@@ -1101,12 +1448,16 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .key("shell-narrow")
             .w_full()
             .h_full()
+            .fill(col_main())
             .child(
                 el()
                     .key("narrow-header")
                     .h(48.0)
                     .w_full()
-                    .child(text(s.core.status)),
+                    .px(16.0)
+                    .center_y()
+                    .fill(col_sidebar())
+                    .child(body_text(s.core.status.clone()).truncate()),
             )
             .child(body)
             .child(
@@ -1114,34 +1465,38 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .key("narrow-nav")
                     .h(56.0)
                     .w_full()
+                    .fill(col_sidebar())
                     .child(
                         el()
                             .key("nav-channels")
-                            .w_full()
+                            .grow(1.0)
                             .h_full()
+                            .center()
                             .on_press(|a: &mut App| a.page = Page::Channels)
-                            .child(text(i18n::translate("rune-nav-servers"))),
+                            .child(text(i18n::translate("rune-nav-servers")).color(if s.page == Page::Channels { Color::srgb(0xffffff) } else { col_muted() })),
                     )
                     .child(
                         el()
                             .key("nav-chat")
-                            .w_full()
+                            .grow(1.0)
                             .h_full()
+                            .center()
                             .on_press(|a: &mut App| a.page = Page::Chat)
-                            .child(text(i18n::translate("rune-nav-chat"))),
+                            .child(text(i18n::translate("rune-nav-chat")).color(if s.page == Page::Chat { Color::srgb(0xffffff) } else { col_muted() })),
                     )
                     .child(
                         el()
                             .key("nav-settings")
-                            .w_full()
+                            .grow(1.0)
                             .h_full()
+                            .center()
                             .on_press(|a: &mut App| a.page = Page::Settings)
-                            .child(text(i18n::translate("rune-nav-settings"))),
+                            .child(text(i18n::translate("rune-nav-settings")).color(if s.page == Page::Settings { Color::srgb(0xffffff) } else { col_muted() })),
                     ),
             );
     }
 
-    let mut shell = row().key("shell-wide").w_full().h_full();
+    let mut shell = row().key("shell-wide").w_full().h_full().fill(col_main());
     shell = shell.child(guild_rail(s));
     shell = shell.child(channel_list(s).w(sidebar_w));
     shell = shell.child(match s.page {
@@ -1202,6 +1557,41 @@ mod tests {
             .count()
     }
 
+    fn rect_of(rt: &Runtime<App>, key: &str) -> Option<[f32; 4]> {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.rect)
+    }
+
+    /// No text leaf may paint past its parent column's right edge (the
+    /// J23 bleed where guild/channel names ran over the conversation).
+    fn assert_no_text_overflow(rt: &Runtime<App>) {
+        // Column paths as they appear in element paths (key alone is not a
+        // path prefix for nested keys like shell-wide/...).
+        let cols: Vec<(String, [f32; 4])> = ["rail", "sidebar", "members", "conversation"]
+            .iter()
+            .filter_map(|k| {
+                rt.elements().iter().find(|e| e.key.as_deref() == Some(*k))
+                    .map(|e| (e.path.clone(), e.rect))
+            })
+            .collect();
+        for e in rt.elements() {
+            if e.role != "text" {
+                continue;
+            }
+            if let Some((_, col_rect)) = cols.iter().find(|(p, _)| e.path.starts_with(p)) {
+                let right = e.rect[0] + e.rect[2];
+                let col_right = col_rect[0] + col_rect[2];
+                assert!(
+                    right <= col_right + 0.5,
+                    "text {:?} right {} overflows column right {}",
+                    e.path, right, col_right
+                );
+            }
+        }
+    }
+
     #[test]
     fn wide_renders_demo_timeline() {
         let rt = run_at(1120.0, 760.0);
@@ -1220,6 +1610,35 @@ mod tests {
                     || e.path.contains("/rows/msg-")),
             "message rows mounted"
         );
+        // Discord-shaped geometry: rail < sidebar < conversation < members,
+        // full height, no overlaps (J23 follow-up).
+        let rail = rect_of(&rt, "rail").expect("rail");
+        let sidebar = rect_of(&rt, "sidebar").expect("sidebar");
+        let conv = rect_of(&rt, "conversation").expect("conversation");
+        let members = rect_of(&rt, "members").expect("members");
+        assert_eq!(rail[0], 0.0);
+        assert!((sidebar[0] - (rail[0] + rail[2])).abs() < 0.5, "sidebar abuts rail");
+        assert!((conv[0] - (sidebar[0] + sidebar[2])).abs() < 0.5, "conversation abuts sidebar");
+        assert!((members[0] - (conv[0] + conv[2])).abs() < 0.5, "members abut conversation");
+        assert!((members[0] + members[2] - 1120.0).abs() < 0.5, "members reach right edge");
+        for r in [rail, sidebar, conv, members] {
+            assert!((r[3] - 760.0).abs() < 0.5, "column full height: {r:?}");
+        }
+        // Demo members seeded so the right column is not dead space.
+        let people = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("member-") && !k.starts_with("member-avatar"))).count();
+        assert!(people >= 3, "seeded member rows mounted: {people}");
+        assert_no_text_overflow(&rt);
+        // Proper Discord skeleton (J23 follow-up): guild header, categorized
+        // sidebar sections, user panel, channel header, message avatars.
+        for key in ["guild-header", "section-favorites", "user-panel", "channel-header", "header-name"] {
+            assert!(has_key(&rt, key), "skeleton key {key} present");
+        }
+        let sections = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("section-"))).count();
+        assert!(sections >= 3, "sidebar sections (favorites + categories): {sections}");
+        let avatars = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("avatar-"))).count();
+        assert!(avatars >= 1, "message avatars mounted: {avatars}");
+        let dms = rt.elements().iter().filter(|e| e.key.as_deref() == Some("guild-home")).count();
+        assert_eq!(dms, 1, "rail home/DMs entry");
     }
 
     #[test]
@@ -1238,6 +1657,15 @@ mod tests {
     fn narrow_navigation_switches_pages() {
         let mut rt = run_at(360.0, 640.0);
         assert!(has_key(&rt, "conversation"));
+        // Bottom nav splits the width in thirds (regression: `.w_full()`
+        // per child pushed nav-chat/nav-settings offscreen, J23 follow-up).
+        let nav = rect_of(&rt, "narrow-nav").expect("narrow-nav");
+        for (key, x) in [("nav-channels", 0.0), ("nav-chat", 120.0), ("nav-settings", 240.0)] {
+            let r = rect_of(&rt, key).unwrap_or_else(|| panic!("{key} present"));
+            assert!((r[0] - x).abs() < 0.5, "{key} x={} want {x}", r[0]);
+            assert!((r[2] - 120.0).abs() < 0.5, "{key} w={} want 120", r[2]);
+        }
+        assert!((nav[2] - 360.0).abs() < 0.5);
         let (x, y) = rt.find("nav-channels").expect("channels nav present");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);

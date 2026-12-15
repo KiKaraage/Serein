@@ -1512,3 +1512,129 @@ known gaps (not skeleton): header action icons reuse INFO/STAR where
 the catalog has no bell/pin/inbox/threads glyph; the `@𝖘𝖓𝖎𝖎𝖝.`
 mention pill still tofus (mathematical-alphanumeric glyphs absent
 from Hanken — fixture name, not layout). Nothing pushed.
+
+### J25 — 2026-12-15: full feature parity + Serein palette/dimensions + Discord improvements
+
+**Inventory (egui → Rune).** Every egui surface was inventoried
+against the Rune shell: 16 settings pages (`crates/ui/src/settings.rs`
+`Page::ALL`), Friends (Online/All/Pending/Blocked/Add), Search pane
++ Pins popout, Forum post list + post composer, Voice channel/call
+stage, DM docked profile, Thread view/start, server rail folders,
+channel browser/menus, profiles, polls, reactions, embeds,
+attachments, stickers, components, onboarding, switcher, archives,
+new-message, invites, server settings/admin, keybinds, storage,
+updates, themes/extensions catalogs. The Rune shell previously had:
+Chat (timeline/composer/markdown/embeds/attachments/reactions/spoiler
+reveal), Channels sidebar, Voice stage (tiles), Forum overview stub,
+Search stub, Settings stub (fonts+language+extensions catalog).
+
+**Landed in `tools/rune-shell` (demo/offline seam, real state):**
+
+- **Dimensions/palette:** Serein Standard dark (`#0e0e10` base,
+  `#141416` sidebar, `#18181b` chat, `#202023` raised, `#27272a`
+  border, `#ededed`/`#cfcfd4`/`#94949c` text, azure `#1a72e8`)
+  replaces J24's Discord greys. Rail 64pt/40pt tiles (was 72/48),
+  sidebar 236pt clamped 190..=360 preserving 260pt for conversation
+  (egui `prepare_reading_sidebar`), channel rows 34pt, headers 48pt
+  with bottom hairline, member rows 42pt, message avatars 40pt.
+- **Timeline parity:** grouped rows (egui `RowGrouping`: same author,
+  <300 s, no reply/system/unsupported) collapse to gutter-clock rows
+  (40pt gutter, `HH:MM`), day dividers (`MM/DD/YYYY` with rules),
+  egui header time (`Yesterday at …` / clock today / full date),
+  virtual-row keys include grouping/day, estimates subtract the 52pt
+  grouped savings and reserve embeds/attachments/reactions/
+  components/stickers/poll chrome per egui's estimators.
+- **Channel header:** `# name | topic` + border, thread/pin/members
+  vector actions (local `ICON_THREAD/PIN/PEOPLE/BELL/GEAR/
+  HEADPHONES/SEND` in `pages.rs` filling kit-glyph gaps), 144×28
+  search pill opening the Search pane; pin toggles the Pins pane
+  (`request_pins`), members toggles the member pane.
+- **Friends page** (`Page::Friends`, rail Home navigates here):
+  header tabs Online/All/Pending(n)/Blocked & Ignored/Add Friend
+  (green), search field, `Heading — N` counts, 56pt person rows
+  (40pt avatar + presence dot + name/status), empty states, Add
+  Friend username field draining `add_friend`, Pending segmented
+  Incoming/Outgoing with accept/reject affordances (display in
+  demo; resolution drains via `resolve_friend_request` when wired
+  by the desktop host — shell never connects).
+- **Search/Pins panes** (320pt right panes): query field draining
+  `request_search`, hit cards (avatar/author/time/excerpt) from
+  `core.search.page`, pins list from the pins view; close returns
+  to conversation.
+- **Forum posts page:** for a selected forum (kind 15/16), New Post
+  composer card (close/title/body/Cancel/Post draining
+  `create_post`), Activity/Created sort toggle, post cards
+  (thumb, title, pinned star, last-activity time, NEW badge via
+  `post_unread`) opening the Thread page; empty state parity.
+- **Voice detail:** tile grid (call participants → roster fallback,
+  bounded 64) with video placeholders and muted badges, plus a
+  controls row (mute/deafen/video/leave affordances). Wide
+  selection of a voice channel routes here; `Page::Voice` too.
+- **DM profile pane:** 1:1 DMs dock the recipient card (340pt,
+  banner/avatar/name/username/bio/Message) instead of members,
+  matching egui `dm_profile_panel`.
+- **Thread page:** starter header (title + `Started from #parent`)
+  over the normal conversation timeline, plus a Create Thread row
+  (name field + button draining `Action::CreateThread`) when
+  `can_create_thread` — Discord's thread chrome over Serein's
+  timeline renderer.
+- **Settings modal (full-window, Discord shape + Serein inventory):**
+  232pt nav (search field filtering by label/description, three
+  sections User/App/Customization, all 16 pages, logout row,
+  `Serein <version>` + unofficial line), content pane with
+  heading/description/close and a 720pt-capped scroll;
+  narrow widths keep the page list stacked (egui pivots to a
+  select at <620pt; shell stacks — recorded deviation). Pages:
+  Account (banner/avatar/display-name/Managed-in-Discord/session),
+  Profile (display name/bio/pronouns drafts draining
+  `save_own_profile`), Messaging Permissions (spam radios,
+  guild-scoped DM/filter switches, friend-source toggles,
+  personalized + connected-games draining
+  `update_messaging_permissions` Changes), Storage (clear-cache
+  row), Appearance (theme preset swatches, accent swatch/reset,
+  text-size steppers 80–125%, cosmetics switches, layout
+  sidebar-width/members switches, font picker), Chat (reading
+  switches bound to session prefs: animate GIFs, hide media
+  links, blur spoilers, hide blocked, compact spacing, confirm
+  links, emoticons, hidden channels, nitro suggestions),
+  Notifications (overview/idle, sound volume + per-sound switches
+  on `notification_preferences::Device`, badges), Voice (device
+  selects, PTT switch, camera list, processing hint), Keybinds
+  (Navigation/Chat/Voice action lists), Activity (share switch,
+  current game, added games), Language & Time (language select
+  draining `i18n::set_language`, 12/24h radios), General
+  (startup/window/graphics rows), Network (mode select), Updates
+  (version card + check button, disabled in demo), Themes +
+  Extensions (catalog sections). Switches/sliders actually mutate
+  shell prefs (session-local; persistence belongs to the desktop
+  shell, as with reading prefs in egui). Settings is a
+  full-window modal: `view()` returns it directly, replacing
+  rail+sidebar+chat like egui's modal.
+- **Skeleton placeholders:** `pages::skeleton_rows` (circle + two
+  bars, muted@22% per egui `skeleton::fill`) for loading-shaped
+  surfaces; forum/search empty states use it indirectly via
+  `empty_state`.
+
+**Still display/demo-only (honest boundaries, unchanged from J24):**
+no transport/login/credential store (demo fixtures only by the
+synthetic-data rule); avatar/nameplate artwork is initials tiles
+(real CDN art is the media milestone); voice join/mute/camera and
+friend accept/reject, profile save, and theme/accent selection
+apply to session state/demo drains only — the desktop shell owns
+persistence and the gateway. Server settings/admin, channel
+browser/menus, onboarding, switcher, archives UI, polls authoring,
+sticker/emoji/GIF pickers, and components rendering remain
+unported surfaces (listed here so parity is not overstated);
+message rendering itself (markdown/embeds/attachments/reactions/
+spoilers via the earlier spikes) is at parity for the fixture.
+Times are UTC (no TZ layer in the shell yet).
+
+**Tests (serial, cold):** shell **32/32** (`cargo test --locked`,
+EXIT:0) including new `settings_all_pages_mount` (all 16 nav
+entries + modal) and `friends_page_mounts_tabs`; wide geometry
+pins now assert rail 64 / sidebar 236 / day-divider / search pill /
+grouped gutter-time. Headless `--snap` wide/settings/friends exit
+0 (`/tmp/headless-layout5/`): wide reads Discord (grouped rows,
+day dividers, search pill, vector header icons); settings is a
+proper two-pane modal with working switches/steppers. Nothing
+pushed.

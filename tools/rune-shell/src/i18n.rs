@@ -50,7 +50,7 @@ fn bundle_for(tag: &str, source: &str) -> FluentBundle<FluentResource> {
 static ACTIVE_TAG: LazyLock<std::sync::Mutex<String>> =
     LazyLock::new(|| std::sync::Mutex::new("en-US".to_owned()));
 
-fn active_tag() -> String {
+pub fn active_tag() -> String {
     ACTIVE_TAG.lock().expect("language lock").clone()
 }
 

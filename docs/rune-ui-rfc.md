@@ -11,7 +11,8 @@ implementation. The non-UI crates (`model`, `discord-protocol`, `discord-api`,
 `discord-gateway`, `discord-voice`, `client-core`, `local-store`, `platform`) are
 not in scope: they are already UI-agnostic and would not change. The scope is
 `crates/ui` (~240k lines including `apps/desktop`) replaced by a new Rune UI
-crate and a new desktop shell, vendoring Rune itself at a pinned revision.
+crate and a new desktop shell, consuming Rune as a git dependency at a pinned
+revision (journal J26).
 
 Labels in this document follow the repo convention: **documented** (stated in
 upstream docs), **restricted** (verified in source), **unofficial** (we rely on
@@ -37,9 +38,11 @@ here:
    where absolutely needed (§7).
 6. **Login webview:** Servo embedding to be evaluated (§8).
 7. **i18n:** try `rune-i18n` (§9).
-8. **Vendoring:** vendor Rune itself at a pinned revision (like today's
-   `vendor/egui`), rather than consuming git dependencies with
-   `[patch.crates-io]` overrides.
+8. **Vendoring (superseded by J26):** the original decision was to vendor
+   Rune at a pinned revision (like `vendor/egui`). J26 reversed this: Rune is
+   a git dependency at anomalyco/opencode's exact dev pin, bumped at
+   milestone boundaries (roughly every day or two), since upstream retired
+   its patched fork crates and Serein carried no local library patches.
 9. **Packaging:** x86_64 Flatpak first; all existing packaging formats later.
 10. **Design:** Discord-like layout with new chrome is acceptable; pixel
     fidelity to the egui UI is not required.
@@ -142,12 +145,13 @@ the specific costs above, not on novelty.
 
 ### Dependency and toolchain facts (measured)
 
-- A consumer must add five `[patch.crates-io]` entries (`winit`,
+- Older Rune revisions needed five `[patch.crates-io]` entries (`winit`,
   `wgpu-hal`, `naga`, `sctk-adwaita`, `parley_engine`) at the **same git rev**
-  as the `rune` dependency, or Cargo silently builds duplicate copies. With
-  vendoring this becomes path dependencies inside the vendored tree (the
-  forks are already path dependencies of the vendored checkout), which is the
-  simpler and more reproducible shape for Flatpak offline builds.
+  as the `rune` dependency, or Cargo silently built duplicate copies. Those
+  forks were retired upstream before the J26 pin (`8da48832ac`), so the Rune
+  git dependency needs no fork patches. Keep every `anomalyco/rune` line on
+  one rev; `cargo vendor --locked` vendors git sources too, so the Flatpak
+  offline build still works.
 - Rune pins rustc 1.99.1; Serein pins 1.100.1 and the Flatpak manifest asserts
   equality with Serein's pin. Verified externally:
   `cargo check -p hello` at Rune `be0b669b` compiles clean under 1.100.1, so
@@ -177,7 +181,7 @@ the specific costs above, not on novelty.
 | Dimension | egui today | Rune | Verdict |
 |---|---|---|---|
 | Programming model | Immediate mode; rerun `ui()` per repaint; own caches and repaint-discipline patches | Retained; keyed identity; `Live<T>` zero-commit updates; springs without re-running `view` | Rune wins runtime behaviour; idioms must be relearned; semantic rewrite, not translation |
-| Fork/dependency burden | 31 own patches; upstream takes PRs; slow base | No own patches, but 5 pinned fork crates; pre-release, no PRs, no releases | Converts semantic rebasing into mechanical rev bumps; see §3 |
+| Fork/dependency burden | 31 own patches; upstream takes PRs; slow base | No own patches, no fork patches at the J26 rev; pre-release, no PRs, no releases | Converts semantic rebasing into mechanical rev bumps; see §3, J26 |
 | Text rendering/editing | CPU grayscale; Serein gamma/RTL/emoji patches | Parley + Windfoil GPU outlines; selectable smoothing; `rune-edit` with pills/bidi/IME/undo | Biggest visible win; biggest spike (§5) |
 | Layout/virtualization | Manual placer; fixed-height `show_rows`; Serein hand-rolled the rest | Taffy flex/grid; `virtual_rows` with estimates/sections/append-only; anchored popovers | Better primitives; different footguns; spike (§6) |
 | Custom paint | `ui.painter().add(Shape::…)` anywhere | `Shape` ops; `El::effect` + `Compositor` escape hatch | Loses spontaneity for one-offs; wins retained damage |
@@ -561,10 +565,11 @@ window, GPU surface, or live IME — per-OS live verification remains open
 
 ## 12. Package/build consequences (x64 Flatpak first)
 
-- Vendor Rune as a tracked subtree (like `vendor/egui`): path deps, offline
-  `cargo vendor --locked` in Flatpak prep unchanged; `build.py`'s
-  `git ls-files` copy includes it automatically. Drop the vendored
-  `rust-toolchain.toml`; keep Serein's 1.100.1 pin (verified compatible).
+- Consume Rune as a git dependency pinned to `8da48832ac1b05584ce58d46d963120a4530b344`
+  (J26), not a tracked source subtree: `cargo vendor --locked` in Flatpak prep
+  vendors git sources too, and `build.py`'s `git ls-files` copy no longer needs
+  a Rune tree. Keep Serein's 1.100.1 toolchain pin (upstream's 1.99.1 code was
+  verified compatible at J4).
 - Trim Rune features for Flatpak (opencode-rune's
   `default-features=false, features=["hunspell","media"]` is the template);
   keep WebKitGTK 6.0 + GStreamer modules from the GNOME runtime/SDK as today.
@@ -608,9 +613,9 @@ rebuild estimate (§6).
 
 Proceed, in this order, honouring the kill criteria in §11:
 
-1. Vendor Rune (pinned rev, Serein toolchain) behind the Flatpak x64 build;
-   prove a linked `hello`-class binary and `--snap`/`--tree` run in the
-   builder environment (Q1 evidence).
+1. Pin Rune as a git dependency (J26 rev, Serein toolchain) behind the Flatpak
+   x64 build; prove a linked `hello`-class binary and `--snap`/`--tree` run in
+   the builder environment (Q1 evidence).
 2. Composer spike (§5 cases as tests). Kill: any case needs a `rune-edit` fork.
 3. Timeline spike (§6) including Discord markdown rebuild estimate. Kill:
    anchoring/toolbar-overlap fights the layout model.
@@ -1638,3 +1643,32 @@ grouped gutter-time. Headless `--snap` wide/settings/friends exit
 day dividers, search pill, vector header icons); settings is a
 proper two-pane modal with working switches/steppers. Nothing
 pushed.
+
+### J26 — 2026-12-16: Rune as a pinned git dependency (opencode's exact rev)
+
+Owner reversed decision #8: Rune is no longer a vendored source tree. Both
+standalone Rune workspaces (`tools/rune-shell`, `tools/rune-spikes`) now use
+git dependencies at anomalyco/opencode's exact dev pin,
+`8da48832ac1b05584ce58d46d963120a4530b344` (2026-12-16, #8185), with all
+Rune lines on the same URL and rev. Bump policy: only when a milestone or big
+feature is finished, practically every day or two, not on upstream's own
+~12-20 bumps/day cadence. Bumps must move the shell and spikes together and
+keep the rev identical across every line.
+
+Why the switch is safe now: at the J22 rev (`a817ed3c4`) upstream still had
+six patched fork crates requiring downstream `[patch.crates-io]` entries;
+at this rev upstream's root manifest has no patch table and no `vendor/`
+directory, so the git dependency needs no fork patches. Serein's vendored
+tree had zero local library edits (`SEREIN-PATCH.md`); its only changes were
+manifest de-workspacing, which git dependencies resolve upstream instead.
+Deleted `vendor/rune/` (7,807 tracked files, 155 MB) and its provenance file.
+`cargo vendor --locked` vendors git sources too, so Flatpak's offline prep
+keeps working; only the `git ls-files` copy of the Rune tree disappears.
+
+Lockfiles regenerated for both workspaces. The shell's wasmi family was
+re-pinned to 2.0.4 across `wasmi`, `wasmi_collections`, `wasmi_core`, and
+`wasmi_ir` (J18: 2.0.6 renamed ops break 2.0.4's dispatch loop). Verified:
+`cargo metadata --locked` for both workspaces, and `cargo check --locked` on
+`tools/rune-shell` (7 pre-existing lint warnings, no errors). Not re-run:
+the 32 shell tests, seven spikes, headless snaps, and Flatpak build; those
+are the next milestone's validation, not blockers for the source switch.

@@ -6,20 +6,21 @@ license = "MIT"
 publish = false
 
 # Milestone-1 gate shell (docs/rune-ui-rfc.md §11, journal J4): smallest
-# linked Rune binary against the vendored tree, trimmed features
-# (opencode-rune template: default-features = false + hunspell + media),
-# plus png/x11/dbus/accessibility so headless --snap/--tree and a real
-# window both work. Deliberately NOT a shipped-workspace member yet: it
-# lives outside the workspace (own [workspace] below, excluded in the root
-# manifest) until the Q1 gate passes.
+# linked Rune binary, trimmed features (opencode-rune template:
+# default-features = false + hunspell + media), plus png/x11/dbus/accessibility
+# so headless --snap/--tree and a real window both work. Deliberately NOT a
+# shipped-workspace member yet: it lives outside the workspace (own
+# [workspace] below, excluded in the root manifest) until the Q1 gate passes.
+# Journal J26: Rune is a git dependency at anomalyco/opencode's exact dev pin
+# (not a vendored source tree). Bump only when a milestone/big feature lands,
+# i.e. roughly every day or two, and keep every Rune line on the same rev.
 [dependencies]
-rune = { path = "../../vendor/rune/crates/rune", default-features = false, features = ["accessibility", "dbus", "hunspell", "media", "png", "x11"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "8da48832ac1b05584ce58d46d963120a4530b344", default-features = false, features = ["accessibility", "dbus", "hunspell", "media", "png", "x11"] }
 # Vector glyph catalog for shell chrome icons (mic/search/plus/etc.);
 # Hanken Grotesk has no emoji coverage, so emoji text placeholders tofu.
-rune-kit-core = { path = "../../vendor/rune/crates/rune-kit-core", default-features = false }
-# Real state seam (option b, RFC journal J8): the vendored manifests no
-# longer inherit from a workspace root, so this standalone workspace can
-# depend on the shipped crates in one graph. client-core is the single
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "8da48832ac1b05584ce58d46d963120a4530b344", default-features = false }
+# Real state seam (option b, RFC journal J8): this standalone workspace
+# depends on the shipped crates in one graph. client-core is the single
 # UI-thread state owner; test-support seeds synthetic demo states through
 # the same Envelope/Event path the egui app uses (offline only). Note:
 # feature unification pulls client-core's `transport` (wreq/BoringSSL)
@@ -53,24 +54,17 @@ btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf37
 btls-sys = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
 tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
 
-# Rune's forks must be patched in the consuming workspace root (RFC §3).
-wgpu = { path = "../../vendor/rune/vendor/wgpu" }
-wgpu-hal = { path = "../../vendor/rune/vendor/wgpu-hal" }
-naga = { path = "../../vendor/rune/vendor/naga" }
-winit = { path = "../../vendor/rune/vendor/winit" }
-sctk-adwaita = { path = "../../vendor/rune/vendor/sctk-adwaita" }
-parley_engine = { path = "../../vendor/rune/vendor/parley_engine" }
-
 # Release profile mirrors upstream Rune's workspace release profile
 # (opt-level = "s", lto = "thin", codegen-units = 1, strip = "symbols"),
 # plus the six opt-level = 3 leaf pins upstream keeps fast: this shell is
-# its own workspace and does not inherit the vendored root's profiles, so
+# its own workspace and does not inherit upstream's profile table, so
 # without this section it would silently ship at cargo defaults
 # (opt-level 3, no LTO, unstripped). The wasmi opt-level = "z" pins are
 # intentionally omitted: the shell graph's wasmi 2.0.4 family arrives via
 # shipped crates (extensions), not Rune's optional `math` sandbox, and
 # upstream's z pins exist to shrink that interpreter. Recorded in
-# docs/rune-ui-rfc.md journal J22.
+# docs/rune-ui-rfc.md journal J22; J26 switched the source from a vendored
+# tree to the pinned git repo.
 [profile.release]
 opt-level = "s"
 lto = "thin"

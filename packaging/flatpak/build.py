@@ -61,9 +61,9 @@ def prepare(destination):
     config = output("rustup", "run", pin, "cargo", "vendor", "--locked", "cargo-vendor", cwd=source)
     with (source / ".cargo/config.toml").open("a") as stream:
         stream.write("\n" + config + "\n")
-    # J21/J22: the Rune shell (tools/rune-shell) is a separate workspace with
-    # its own lockfile and graph (path deps into vendor/rune + shipped
-    # crates). Vendor its registry deps the same way, into a build-time-only
+    # J21/J22/J26: the Rune shell (tools/rune-shell) is a separate workspace
+    # with its own lockfile and graph (pinned git deps into anomalyco/rune +
+    # shipped crates). Vendor its deps the same way, into a build-time-only
     # config under tools/rune-shell/.cargo/ (never committed), so the shipped
     # prepare path above stays byte-identical by default and the shell build
     # in the manifest is fully offline. The vendored directory lives in the

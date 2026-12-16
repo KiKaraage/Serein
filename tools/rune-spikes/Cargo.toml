@@ -33,21 +33,13 @@ path = "src/bin/hover_toolbar.rs"
 name = "login_coexistence"
 path = "src/bin/login_coexistence.rs"
 
-# Spikes run against the vendored Rune tree (vendor/rune, pinned
-# be0b669b885086a0d3000b19c61b16df40f912b8; docs/rune-ui-rfc.md §3, §11).
+# Spikes run against anomalyco/opencode's exact Rune pin (journal J26:
+# 8da48832ac1b05584ce58d46d963120a4530b344 on dev; docs/rune-ui-rfc.md §3,
+# §11). Bump with the shell in the same commit, at milestone boundaries.
 [dependencies]
-rune = { path = "../../vendor/rune/crates/rune" }
-rune-edit = { path = "../../vendor/rune/crates/rune-edit" }
-rune-kit-core = { path = "../../vendor/rune/crates/rune-kit-core", features = ["markdown"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "8da48832ac1b05584ce58d46d963120a4530b344" }
+rune-edit = { git = "https://github.com/anomalyco/rune", rev = "8da48832ac1b05584ce58d46d963120a4530b344" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "8da48832ac1b05584ce58d46d963120a4530b344", features = ["markdown"] }
 
 [workspace]
 
-# Rune's forks must be patched in the consuming workspace root (RFC §3).
-# Path patches into the vendored tree.
-[patch.crates-io]
-wgpu = { path = "../../vendor/rune/vendor/wgpu" }
-wgpu-hal = { path = "../../vendor/rune/vendor/wgpu-hal" }
-naga = { path = "../../vendor/rune/vendor/naga" }
-winit = { path = "../../vendor/rune/vendor/winit" }
-sctk-adwaita = { path = "../../vendor/rune/vendor/sctk-adwaita" }
-parley_engine = { path = "../../vendor/rune/vendor/parley_engine" }

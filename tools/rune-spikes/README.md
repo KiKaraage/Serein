@@ -10,6 +10,6 @@ cargo run --manifest-path tools/rune-spikes/Cargo.toml --bin timeline_virtual
 cargo run --manifest-path tools/rune-spikes/Cargo.toml --bin narrow_mode
 ```
 
-Paths in `Cargo.toml` point at the vendored Rune tree (`vendor/rune`, pinned `be0b669b885086a0d3000b19c61b16df40f912b8`); see `vendor/rune/SEREIN-PATCH.md` and `docs/rune-ui-rfc.md` §3, §12. The five `[patch.crates-io]` entries point at the fork crates inside that tree. Each binary prints `PASS`/`FAIL` per case and exits non-zero on the first failure; its header states the kill criterion it tests.
+The Rune crates are git dependencies pinned to `8da48832ac1b05584ce58d46d963120a4530b344` (anomalyco/opencode's exact dev pin; `docs/rune-ui-rfc.md` §3, §12 and journal J26). Bump all three Rune lines together with `tools/rune-shell` at milestone boundaries, roughly every day or two. Upstream retired its patched fork crates at this rev, so no `[patch.crates-io]` entries are needed. Each binary prints `PASS`/`FAIL` per case and exits non-zero on the first failure; its header states the kill criterion it tests.
 
 Spikes 4–6 (`inline_images`, `discord_markdown`, `hover_toolbar`) need `rune-kit-core` with the `markdown` feature; expect a longer first build (kit-core is the largest Rune crate). All six binaries are headless; the `hover_toolbar` harness honours the runtime's exit-transition semantics (a removed toolbar stays mounted as `exiting` until it settles).

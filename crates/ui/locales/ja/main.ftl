@@ -7124,3 +7124,5 @@ inbox-mentions = メンション
 inbox-mention-count = メンション { $count } 件
 inbox-unreads = 未読
 inbox-mark-visible-read = 表示中の項目を既読にする
+channel-hidden-name = 非表示のチャンネル
+channel-hidden-access = アクセス権がありません

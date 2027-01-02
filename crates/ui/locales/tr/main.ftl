@@ -7142,3 +7142,5 @@ inbox-mentions = Bahsedilmeler
 inbox-mention-count = { $count } bahsedilme
 inbox-unreads = Okunmamışlar
 inbox-mark-visible-read = Görünenleri okundu olarak işaretle
+channel-hidden-name = Gizli kanal
+channel-hidden-access = Erişim izniniz yok

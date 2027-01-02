@@ -7236,3 +7236,5 @@ inbox-mention-count =
     }
 inbox-unreads = Não lidas
 inbox-mark-visible-read = Marcar visíveis como lidas
+channel-hidden-name = Canal oculto
+channel-hidden-access = Você não tem acesso

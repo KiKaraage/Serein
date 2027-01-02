@@ -7164,3 +7164,5 @@ inbox-mentions = 멘션
 inbox-mention-count = 멘션 { $count }개
 inbox-unreads = 읽지 않음
 inbox-mark-visible-read = 보이는 항목을 읽음으로 표시
+channel-hidden-name = 숨겨진 채널
+channel-hidden-access = 접근 권한이 없습니다

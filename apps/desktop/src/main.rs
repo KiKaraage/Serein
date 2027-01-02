@@ -4653,6 +4653,7 @@ impl Desktop {
 							user_limit: Patch::Absent,
 							bitrate: Patch::Absent,
 							topic: Patch::Absent,
+							obfuscated: Patch::Absent,
 							slowmode: Patch::Absent,
 							id: channel,
 							name: name.map_or(Patch::Absent, Patch::Value),
@@ -5040,6 +5041,7 @@ impl Desktop {
 							kind: 11,
 							recipients: vec![],
 							last_message: None,
+							obfuscated: false,
 							member_list_id: None,
 							tags: (!tags.is_empty()).then(|| {
 								Box::new(model::forum::Tags {
@@ -5101,6 +5103,7 @@ impl Desktop {
 							},
 							recipients: vec![],
 							last_message: None,
+							obfuscated: false,
 							member_list_id: None,
 							tags: None,
 							message_count: None,

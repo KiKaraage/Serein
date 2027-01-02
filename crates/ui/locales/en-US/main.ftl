@@ -7338,3 +7338,5 @@ inbox-mention-count =
     }
 inbox-unreads = Unreads
 inbox-mark-visible-read = Mark visible as read
+channel-hidden-name = Hidden channel
+channel-hidden-access = You don’t have access

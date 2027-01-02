@@ -7200,3 +7200,5 @@ inbox-mentions = Lượt nhắc đến
 inbox-mention-count = { $count } lượt nhắc đến
 inbox-unreads = Chưa đọc
 inbox-mark-visible-read = Đánh dấu mục hiển thị là đã đọc
+channel-hidden-name = Kênh ẩn
+channel-hidden-access = Bạn không có quyền truy cập

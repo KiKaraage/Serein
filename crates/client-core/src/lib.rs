@@ -3081,6 +3081,49 @@ impl State {
 		if envelope.generation != self.generation {
 			return;
 		}
+		let mut envelope = envelope;
+		// A partial update can revoke access, but only a validated full object can restore it.
+		if let Event::ChannelChanged(patch) = &envelope.event
+			&& let Some(old) = self.channel(patch.id)
+		{
+			if matches!(patch.obfuscated, Patch::Value(true)) {
+				let Some(guild) = old.guild else {
+					return;
+				};
+				let kind = if let Patch::Value(kind) = patch.kind {
+					kind
+				} else {
+					old.kind
+				};
+				let parent = match patch.parent_id {
+					Patch::Value(id) => Some(id),
+					Patch::Null => None,
+					Patch::Absent => old.parent_id,
+				};
+				let position = if let Patch::Value(position) = patch.position {
+					position
+				} else {
+					old.position
+				};
+				envelope.event = Event::ChannelCreated(Channel::hidden_stub(
+					old.id, guild, kind, parent, position,
+				));
+			} else if old.obfuscated {
+				return;
+			}
+		}
+		if let Event::ChannelCreated(channel) = &envelope.event
+			&& channel.obfuscated
+			&& self.channel(channel.id).is_some()
+		{
+			self.apply(Envelope {
+				generation: self.generation,
+				event: Event::Unavailable(channel.id),
+			});
+			if self.selected == Some(channel.id) {
+				self.selected = None;
+			}
+		}
 		if self.handle_private_message_event(&envelope.event) {
 			return;
 		}
@@ -3267,7 +3310,9 @@ impl State {
 				|| !channel.guild.is_some_and(|guild| {
 					guild.0 != 0 && self.guilds.iter().any(|known| known.id == guild)
 				})
-				|| self.channel(channel.id).is_some())
+				|| self
+					.channel(channel.id)
+					.is_some_and(|old| !old.obfuscated || old.guild != channel.guild))
 		{
 			return;
 		}
@@ -5527,6 +5572,7 @@ mod tests {
 					recipients: vec![],
 					last_message: None,
 					icon: None,
+					obfuscated: false,
 					member_list_id: None,
 					message_count: None,
 					user_limit: None,
@@ -5546,6 +5592,7 @@ mod tests {
 					recipients: vec![],
 					last_message: None,
 					icon: None,
+					obfuscated: false,
 					member_list_id: None,
 					message_count: None,
 					user_limit: None,
@@ -5565,6 +5612,7 @@ mod tests {
 					recipients: vec![],
 					last_message: None,
 					icon: None,
+					obfuscated: false,
 					member_list_id: None,
 					message_count: None,
 					user_limit: None,
@@ -5649,6 +5697,7 @@ mod tests {
 				recipients: vec![],
 				last_message: None,
 				icon: None,
+				obfuscated: false,
 				member_list_id: None,
 				tags: None,
 				message_count: None,
@@ -5737,6 +5786,7 @@ mod tests {
 				recipients: vec![],
 				last_message: None,
 				icon: None,
+				obfuscated: false,
 				member_list_id: None,
 				tags: None,
 				message_count: None,
@@ -5808,6 +5858,7 @@ mod tests {
 				recipients: vec![],
 				last_message: None,
 				icon: None,
+				obfuscated: false,
 				member_list_id: None,
 				tags: None,
 				message_count: None,
@@ -5960,6 +6011,7 @@ mod tests {
 				recipients: vec![],
 				last_message: None,
 				icon: None,
+				obfuscated: false,
 				member_list_id: None,
 				tags: None,
 				message_count: None,
@@ -6104,6 +6156,7 @@ mod tests {
 						recipients: vec![],
 						last_message: None,
 						icon: None,
+						obfuscated: false,
 						member_list_id: None,
 						tags: None,
 						message_count: None,
@@ -6327,6 +6380,7 @@ mod tests {
 				recipients: vec![],
 				last_message: Some(Id(80)),
 				icon: None,
+				obfuscated: false,
 				member_list_id: Some("known-list".into()),
 				tags: None,
 				message_count: None,
@@ -6359,6 +6413,7 @@ mod tests {
 				position: 0,
 				last_message: None,
 				icon: None,
+				obfuscated: false,
 				member_list_id: None,
 				tags: None,
 				message_count: None,
@@ -6375,6 +6430,7 @@ mod tests {
 					user_limit: Patch::Absent,
 					bitrate: Patch::Absent,
 					topic: Patch::Absent,
+					obfuscated: Patch::Absent,
 					slowmode: Patch::Absent,
 					icon: model::Patch::Absent,
 					id: Id(1),
@@ -6401,6 +6457,7 @@ mod tests {
 					user_limit: Patch::Absent,
 					bitrate: Patch::Absent,
 					topic: Patch::Absent,
+					obfuscated: Patch::Absent,
 					slowmode: Patch::Absent,
 					icon: model::Patch::Absent,
 					id: Id(1),
@@ -6522,6 +6579,7 @@ mod tests {
 				recipients: vec![],
 				last_message: None,
 				icon: None,
+				obfuscated: false,
 				member_list_id: None,
 				tags: None,
 				message_count: None,
@@ -7015,6 +7073,7 @@ mod tests {
 				kind: 0,
 				recipients: vec![],
 				icon: None,
+				obfuscated: false,
 				member_list_id: None,
 				tags: None,
 				message_count: None,
@@ -7029,6 +7088,7 @@ mod tests {
 					user_limit: Patch::Absent,
 					bitrate: Patch::Absent,
 					topic: Patch::Absent,
+					obfuscated: Patch::Absent,
 					slowmode: Patch::Absent,
 					icon: model::Patch::Absent,
 					last_message: model::Patch::Absent,
@@ -7054,6 +7114,7 @@ mod tests {
 					user_limit: Patch::Absent,
 					bitrate: Patch::Absent,
 					topic: Patch::Absent,
+					obfuscated: Patch::Absent,
 					slowmode: Patch::Absent,
 					icon: model::Patch::Absent,
 					last_message: model::Patch::Absent,
@@ -7070,6 +7131,16 @@ mod tests {
 			assert!(state.selected.is_none());
 			assert!(!state.history_pending);
 			assert!(state.select(Id(2)).is_none());
+			let original = state.channels[0].clone();
+			apply(
+				&mut state,
+				Event::ChannelCreated(Channel::hidden_stub(Id(2), Id(1), 4, None, 0)),
+			);
+			assert!(state.channels[0].obfuscated && !state.can_view(Id(2)));
+			assert!(!state.permissions.channels.contains_key(&Id(2)));
+			apply(&mut state, Event::ChannelRestored(original));
+			assert!(!state.channels[0].obfuscated);
+			assert!(!state.can_view(Id(2)));
 			apply(&mut state, Event::Unavailable(Id(2)));
 			assert!(state.channels.is_empty());
 			for id in 1..=MAX_NAV + 1 {
@@ -7089,6 +7160,7 @@ mod tests {
 						kind: 4,
 						recipients: vec![],
 						icon: None,
+						obfuscated: false,
 						member_list_id: None,
 						tags: None,
 						message_count: None,
@@ -7119,6 +7191,7 @@ mod tests {
 					recipients: vec![],
 					last_message: None,
 					icon: None,
+					obfuscated: false,
 					member_list_id: None,
 					tags: None,
 					message_count: None,
@@ -7317,6 +7390,7 @@ mod tests {
 				kind: 1,
 				recipients: vec![user.clone()],
 				icon: None,
+				obfuscated: false,
 				member_list_id: None,
 				tags: None,
 				message_count: None,
@@ -7463,6 +7537,7 @@ mod tests {
 			recipients: vec![],
 			last_message: None,
 			icon: None,
+			obfuscated: false,
 			member_list_id: None,
 			tags: None,
 			message_count: None,
@@ -7567,6 +7642,7 @@ mod tests {
 				recipients: vec![],
 				last_message: None,
 				icon: None,
+				obfuscated: false,
 				member_list_id: None,
 				tags: None,
 				message_count: None,
@@ -7730,6 +7806,7 @@ mod tests {
 						kind: 1,
 						recipients: vec![],
 						icon: None,
+						obfuscated: false,
 						member_list_id: None,
 						tags: None,
 						message_count: None,

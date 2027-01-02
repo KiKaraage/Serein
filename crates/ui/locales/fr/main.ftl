@@ -7244,3 +7244,5 @@ inbox-mention-count =
     }
 inbox-unreads = Non lus
 inbox-mark-visible-read = Marquer les éléments visibles comme lus
+channel-hidden-name = Salon masqué
+channel-hidden-access = Vous n’avez pas accès à ce salon

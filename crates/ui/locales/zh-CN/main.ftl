@@ -7152,3 +7152,5 @@ inbox-mentions = 提及
 inbox-mention-count = { $count } 次提及
 inbox-unreads = 未读
 inbox-mark-visible-read = 将可见项目标为已读
+channel-hidden-name = 隐藏频道
+channel-hidden-access = 你没有访问权限

@@ -7234,3 +7234,5 @@ inbox-mention-count =
     }
 inbox-unreads = Ungelesen
 inbox-mark-visible-read = Sichtbare als gelesen markieren
+channel-hidden-name = Verborgener Kanal
+channel-hidden-access = Kein Zugriff
